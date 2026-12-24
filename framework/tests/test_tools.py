@@ -18,6 +18,12 @@ import gh_sync  # noqa: E402
 
 STUB_SOURCE = REPO_ROOT / "build" / "phase2" / "kbase_ng_stub.c"
 ACCEPTED_KO = REPO_ROOT / "build" / "phase2" / "out" / "kbase_ng_stub.ko"
+NG_SOURCE = REPO_ROOT / "build" / "phase3" / "kbase_ng.c"
+NG_KO_CANDIDATES = (
+    Path("/tmp/opencode/phase3/module/kbase_ng.ko"),
+    REPO_ROOT / "build" / "phase3" / "out" / "kbase_ng.ko",
+)
+NG_KO = next((p for p in NG_KO_CANDIDATES if p.exists()), None)
 
 
 class GhSyncScopeTests(unittest.TestCase):
@@ -29,6 +35,9 @@ class GhSyncScopeTests(unittest.TestCase):
             "framework/kbase_ng_sim/__pycache__/x.pyc",
             "build/phase2/out/kbase_ng_stub.ko",
             "build/phase2/quarantine/x.ko",
+            "build/phase3/out/kbase_ng.ko",
+            "build/phase3/out/kbase_ng.o",
+            "build/phase3/quarantine/x.ko",
             "locks/adb.lock",
             "worklog/agents/a.md",
             "foo/bar.o",
@@ -50,6 +59,10 @@ class GhSyncScopeTests(unittest.TestCase):
             "tools/gh_sync.py",
             "build/phase2/kbase_ng_stub.c",
             "build/phase2/build_stub.sh",
+            "build/phase3/kbase_ng.c",
+            "build/phase3/kbase_ng.mod.c",
+            "build/phase3/build_ng.sh",
+            "build/phase3/module.lds",
             ".github/workflows/ci.yml",
             ".gitignore",
             "ci/kheaders.tar.gz",
@@ -107,6 +120,10 @@ class GhSyncScopeTests(unittest.TestCase):
             "framework/kbase_ng_sim/mmu.py",
             "framework/tests/test_mmu.py",
             "build/phase2/kbase_ng_stub.c",
+            "build/phase3/kbase_ng.c",
+            "build/phase3/kbase_ng.mod.c",
+            "build/phase3/build_ng.sh",
+            "build/phase3/module.lds",
             "tools/ci_checks.py",
             "tools/gh_sync.py",
         ):
@@ -134,12 +151,42 @@ class CiChecksTests(unittest.TestCase):
     def test_stub_source_static_gate_passes(self):
         self.assertEqual(ci_checks.check_stub_source(), [])
 
+    def test_ng_source_static_gate_passes(self):
+        self.assertEqual(ci_checks.check_ng_source(), [])
+
+    def test_ng_mod_source_crc_table_matches(self):
+        self.assertEqual(ci_checks.check_ng_mod_source(), [])
+        self.assertEqual(len(ci_checks.NG_VERSION_CRCS), 45)
+        self.assertEqual(len(ci_checks.NG_ALLOWED_IMPORTS), 44)
+        self.assertEqual(
+            set(ci_checks.NG_VERSION_CRCS) - {"module_layout"},
+            set(ci_checks.NG_ALLOWED_IMPORTS),
+        )
+
+    def test_ng_source_rejects_forbidden_snippets(self):
+        snippets = [
+            "static void f(void *b) { writel(1, b + 0x100); }",
+            "static int g(void) { return request_irq(1, h, 0, \"x\", NULL); }",
+            "static void i(void) { mtk_dvfs_init(NULL); }",
+            "static void j(void) { request_mem_region(0, 0x100, \"x\"); }",
+            "static void k(void) { iowrite32(1, base); }",
+        ]
+        for src in snippets:
+            with self.subTest(src=src):
+                self.assertTrue(ci_checks.scan_ng_source(src), src)
+
     def test_hygiene_scope_clean(self):
         self.assertEqual(ci_checks.check_hygiene(), [])
 
     @unittest.skipUnless(ACCEPTED_KO.exists(), "accepted stub module not present (CI)")
     def test_accepted_stub_module_check(self):
         self.assertEqual(ci_checks.check_module(ACCEPTED_KO), [])
+
+    @unittest.skipUnless(NG_KO is not None, "built kbase_ng.ko not present (CI)")
+    def test_ng_module_check(self):
+        self.assertEqual(ci_checks.check_ng_module(NG_KO), [])
+        versions = ci_checks.parse_versions(NG_KO.read_bytes())
+        self.assertEqual(versions, ci_checks.NG_VERSION_CRCS)
 
     @unittest.skipUnless(STUB_SOURCE.exists(), "stub source not present")
     def test_forbidden_source_fails_static_gate(self):

@@ -4,12 +4,18 @@
 Runs the checks that GitHub Actions invokes after the unit tests:
 
   1. Static gate on the accepted Phase 2 stub source (`build/phase2/kbase_ng_stub.c`)
-     via framework/kbase_ng_sim/safety.py: no DMA/firmware/MMU/MCU-enable/doorbell/
-     request_irq primitives in M3.1 C source.
-  2. Repository hygiene + secret scan over the exact sync scope of tools/gh_sync.py
+     and the Phase 3 M3.1 source (`build/phase3/kbase_ng.c`) via
+     framework/kbase_ng_sim/safety.py: no DMA/firmware/MMU/MCU-enable/doorbell/
+     request_irq primitives, no MMIO writes, no stock-internal substrate calls.
+  2. Phase 3 modversion metadata gate: `build/phase3/kbase_ng.mod.c` CRC table must
+     match the frozen 45-entry table in this file.
+  3. Repository hygiene + secret scan over the exact sync scope of tools/gh_sync.py
      (no .env, no token patterns, no binaries/artifacts, no caches).
-  3. Optional (`--module PATH`): verify an aarch64 relocatable kernel module ELF and
-     that its undefined imports are a subset of the frozen Phase 2 allowlist.
+  4. Optional (`--module PATH`): verify an aarch64 relocatable Phase 2 stub module
+     ELF and that its undefined imports are a subset of the frozen Phase 2 allowlist.
+  5. Optional (`--ng-module PATH`): verify the Phase 3 kbase_ng.ko ELF, exact
+     undefined-import allowlist (44 symbols), exact 45-entry __versions CRC table,
+     and module metadata (name/vermagic/license).
 
 Exit code 0 = all checks passed, 1 = violations found, 2 = usage/IO error.
 Pure Python 3.12 stdlib; never touches the phone.
@@ -32,6 +38,8 @@ sys.path.insert(0, str(FRAMEWORK_DIR))
 import gh_sync  # noqa: E402
 
 STUB_SOURCE = REPO_ROOT / "build" / "phase2" / "kbase_ng_stub.c"
+NG_SOURCE = REPO_ROOT / "build" / "phase3" / "kbase_ng.c"
+NG_MOD_SOURCE = REPO_ROOT / "build" / "phase3" / "kbase_ng.mod.c"
 
 # Frozen undefined-import allowlist for the accepted Phase 2 stub module
 # (build/phase2/kbase_ng_stub.mod.c + nm -u of the accepted .ko). M3.1 keeps only
@@ -60,6 +68,145 @@ ALLOWED_IMPORTS = frozenset(
         "mtk_notify_gpu_power_change",
         "ged_dvfs_gpu_clock_switch_notify",
     }
+)
+
+# Frozen undefined-import allowlist for the Phase 3 M3.1 module (nm -u of the
+# verified build). M3.1 adds only standard kernel APIs needed by the non-DMA
+# core/query driver; no stock-kbase-internal symbol is imported.
+NG_ALLOWED_IMPORTS = frozenset(
+    {
+        "__arch_copy_from_user",
+        "__arch_copy_to_user",
+        "__check_object_size",
+        "__list_add_valid",
+        "__list_del_entry_valid",
+        "__mutex_init",
+        "__platform_driver_register",
+        "__stack_chk_fail",
+        "_dev_err",
+        "_dev_info",
+        "_dev_warn",
+        "_printk",
+        "_totalram_pages",
+        "alt_cb_patch_nops",
+        "arm64_use_ng_mappings",
+        "cpu_hwcaps",
+        "ged_dvfs_gpu_clock_switch_notify",
+        "get_device",
+        "gic_nonsecure_priorities",
+        "gpufreq_bringup",
+        "gpufreq_get_freq_by_idx",
+        "gpufreq_get_shader_present",
+        "gpufreq_power_control",
+        "gpufreq_power_ctrl_enable",
+        "ioremap_prot",
+        "iounmap",
+        "kfree",
+        "kmalloc_caches",
+        "kmalloc_trace",
+        "ktime_get_raw_ts64",
+        "log_post_read_mmio",
+        "log_read_mmio",
+        "misc_deregister",
+        "misc_register",
+        "mtk_notify_gpu_power_change",
+        "mutex_lock",
+        "mutex_unlock",
+        "platform_driver_unregister",
+        "platform_get_irq_byname",
+        "platform_get_resource",
+        "put_device",
+        "scnprintf",
+        "sysfs_create_group",
+        "sysfs_remove_group",
+    }
+)
+
+# Frozen __versions table for kbase_ng.ko (44 imports + module_layout); CRCs
+# reconciled against the target kernel/stock module versions. Mirrors
+# build/phase3/kbase_ng.mod.c and is checked against both the source and the
+# built ELF in CI.
+NG_VERSION_CRCS = {
+    "module_layout": 0xEA759D7F,
+    "_printk": 0x92997ED8,
+    "__platform_driver_register": 0x894C433A,
+    "platform_driver_unregister": 0xE1B15563,
+    "platform_get_resource": 0xDF05713C,
+    "platform_get_irq_byname": 0x7923336F,
+    "ioremap_prot": 0x40863BA1,
+    "iounmap": 0xEDC03953,
+    "arm64_use_ng_mappings": 0xAF56600A,
+    "log_read_mmio": 0x6B722180,
+    "log_post_read_mmio": 0x0C1A5EE3,
+    "gpufreq_bringup": 0xFB01B4E5,
+    "gpufreq_power_ctrl_enable": 0xEA926B14,
+    "gpufreq_power_control": 0xF43C8E9E,
+    "gpufreq_get_shader_present": 0x82667F4D,
+    "gpufreq_get_freq_by_idx": 0x686D006D,
+    "mtk_notify_gpu_power_change": 0x06A043BA,
+    "ged_dvfs_gpu_clock_switch_notify": 0xCCA965AD,
+    "misc_register": 0x06987AEB,
+    "misc_deregister": 0x94A9D12B,
+    "sysfs_create_group": 0xF43D4BFE,
+    "sysfs_remove_group": 0xF1D806DB,
+    "get_device": 0xF181D237,
+    "put_device": 0xC0052169,
+    "_dev_info": 0xEF3CB484,
+    "_dev_warn": 0x0F55BD9B,
+    "_dev_err": 0xF27ED00B,
+    "scnprintf": 0x96848186,
+    "kmalloc_trace": 0xB78E7543,
+    "kmalloc_caches": 0x0F15B38A,
+    "kfree": 0x037A0CBA,
+    "__check_object_size": 0x88DB9F48,
+    "__arch_copy_from_user": 0x2BE0C009,
+    "__arch_copy_to_user": 0x9A85EEBB,
+    "__mutex_init": 0xA571F6B0,
+    "mutex_lock": 0xD5977BFB,
+    "mutex_unlock": 0xED55CABD,
+    "ktime_get_raw_ts64": 0x1EDB69D6,
+    "_totalram_pages": 0x944375DB,
+    "__stack_chk_fail": 0xC2C193D2,
+    "__list_add_valid": 0x68F31CBD,
+    "__list_del_entry_valid": 0xE1537255,
+    "alt_cb_patch_nops": 0x1348649E,
+    "cpu_hwcaps": 0x79E4C52B,
+    "gic_nonsecure_priorities": 0x4B0A3F52,
+}
+
+NG_VERMAGIC = (
+    "6.1.145-android14-11-g9b69cc399ae1-ab14819715 "
+    "SMP preempt mod_unload modversions aarch64"
+)
+
+# Extra Phase 3 source-gate patterns (after stripping comments/strings).
+NG_FORBIDDEN_PATTERNS = (
+    (
+        re.compile(
+            r"\b(?:writel|writew|writeb|writeq|__raw_write[lwbq]|"
+            r"iowrite(?:8|16|32|64)?)\s*\("
+        ),
+        "MMIO write primitive",
+    ),
+    (
+        re.compile(r"\b(?:request|request_threaded|enable|disable)_irq\s*\("),
+        "IRQ request/enable primitive",
+    ),
+    (
+        re.compile(
+            r"\b(?:mtk_common_[A-Za-z0-9_]+|mtk_mfg_counter_init|mtk_dvfs_init|"
+            r"ged_dvfs_write_sysram_[A-Za-z0-9_]+)\s*\("
+        ),
+        "stock-internal substrate call",
+    ),
+    (
+        re.compile(r"\b(?:request_mem_region|release_mem_region)\s*\("),
+        "memory-region claim",
+    ),
+)
+
+MOD_VERSION_ENTRY_RE = re.compile(
+    r'\{\s*0x([0-9A-Fa-f]+)UL\s*,\s*"([^"]+)"\s*\}'
 )
 
 # Secret patterns that must never appear in synced repository files.
@@ -114,10 +261,13 @@ def parse_elf64(data: bytes) -> dict:
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+    e_shstrndx = struct.unpack_from("<H", data, 62)[0]
     if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64:
         raise ElfError("no section headers")
     if e_shoff + e_shentsize * e_shnum > len(data):
         raise ElfError("section header table out of bounds")
+    if e_shstrndx >= e_shnum:
+        raise ElfError("section name string table index out of range")
 
     sections = []
     for i in range(e_shnum):
@@ -138,12 +288,27 @@ def parse_elf64(data: bytes) -> dict:
             {
                 "name_off": sh_name,
                 "type": sh_type,
+                "flags": sh_flags,
                 "offset": sh_offset,
                 "size": sh_size,
                 "link": sh_link,
                 "entsize": sh_entsize,
             }
         )
+
+    shstr = sections[e_shstrndx]
+    s_off, s_size = shstr["offset"], shstr["size"]
+    if s_off + s_size > len(data):
+        raise ElfError("section name string table out of bounds")
+    shstrtab = data[s_off : s_off + s_size]
+    for sec in sections:
+        end = shstrtab.find(b"\0", sec["name_off"])
+        if sec["name_off"] == 0 or end < 0:
+            sec["name"] = ""
+        else:
+            sec["name"] = shstrtab[sec["name_off"] : end].decode(
+                "utf-8", errors="replace"
+            )
 
     undef: set[str] = set()
     for sec in sections:
@@ -182,14 +347,66 @@ def parse_elf64(data: bytes) -> dict:
         "undef": undef,
         "sections": [
             {
+                "name": s["name"],
                 "name_off": s["name_off"],
                 "type": s["type"],
+                "flags": s["flags"],
                 "size": s["size"],
                 "offset": s["offset"],
+                "entsize": s["entsize"],
             }
             for s in sections
         ],
     }
+
+
+def parse_versions(data: bytes) -> dict[str, int]:
+    """Parse the ELF __versions (struct modversion_info[]) table."""
+    elf = parse_elf64(data)
+    sec = next((s for s in elf["sections"] if s["name"] == "__versions"), None)
+    if sec is None:
+        raise ElfError("missing __versions section")
+    if sec["size"] % 64:
+        raise ElfError("malformed __versions section size")
+    if sec["offset"] + sec["size"] > len(data):
+        raise ElfError("__versions section out of bounds")
+    versions: dict[str, int] = {}
+    base = sec["offset"]
+    for idx in range(sec["size"] // 64):
+        off = base + idx * 64
+        crc = struct.unpack_from("<Q", data, off)[0]
+        raw = data[off + 8 : off + 64].split(b"\0", 1)[0]
+        if not raw:
+            raise ElfError("empty version symbol name")
+        try:
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ElfError(f"version symbol name is not utf-8: {exc}") from None
+        if name in versions:
+            raise ElfError(f"duplicate __versions entry: {name}")
+        versions[name] = crc
+    return versions
+
+
+def _version_diff(actual: dict[str, int], expected: dict[str, int]) -> str:
+    parts = []
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    bad = sorted(
+        n for n in set(actual) & set(expected) if actual[n] != expected[n]
+    )
+    if missing:
+        parts.append(f"missing: {', '.join(missing)}")
+    if extra:
+        parts.append(f"unexpected: {', '.join(extra)}")
+    if bad:
+        parts.append(
+            "CRC mismatch: "
+            + ", ".join(
+                f"{n} (0x{actual[n]:08x} != 0x{expected[n]:08x})" for n in bad
+            )
+        )
+    return "; ".join(parts)
 
 
 def check_module(path: Path) -> list[str]:
@@ -218,6 +435,47 @@ def check_module(path: Path) -> list[str]:
     return problems
 
 
+def check_ng_module(path: Path) -> list[str]:
+    """Check ELF identity, exact imports, exact __versions CRCs and metadata."""
+    problems: list[str] = []
+    data = path.read_bytes()
+    try:
+        elf = parse_elf64(data)
+        versions = parse_versions(data)
+    except ElfError as exc:
+        return [f"ng module {path}: ELF parse error: {exc}"]
+    if elf["e_type"] != ET_REL:
+        problems.append(f"ng module {path}: e_type={elf['e_type']} (expected ET_REL=1)")
+    if elf["e_machine"] != EM_AARCH64:
+        problems.append(
+            f"ng module {path}: e_machine={elf['e_machine']} (expected EM_AARCH64=183)"
+        )
+    undef = set(elf["undef"])
+    extra = sorted(undef - NG_ALLOWED_IMPORTS)
+    if extra:
+        problems.append(
+            f"ng module {path}: undefined imports not in allowlist: {', '.join(extra)}"
+        )
+    missing = sorted(NG_ALLOWED_IMPORTS - undef)
+    if missing:
+        problems.append(
+            f"ng module {path}: expected imports missing: {', '.join(missing)}"
+        )
+    if versions != NG_VERSION_CRCS:
+        problems.append(
+            f"ng module {path}: __versions table mismatch: "
+            + _version_diff(versions, NG_VERSION_CRCS)
+        )
+    for needle, label in (
+        (b"name=kbase_ng\0", "name=kbase_ng"),
+        (b"license=GPL\0", "license=GPL"),
+        (("vermagic=" + NG_VERMAGIC).encode() + b"\0", "expected vermagic"),
+    ):
+        if needle not in data:
+            problems.append(f"ng module {path}: missing {label} metadata")
+    return problems
+
+
 def check_stub_source() -> list[str]:
     """Run the M3.1 static gate over the accepted stub source."""
     problems: list[str] = []
@@ -235,6 +493,60 @@ def check_stub_source() -> list[str]:
     if re.search(r"\brequest_(?:threaded_)?irq\s*\(", stripped):
         problems.append("static gate: request_irq present in stub source")
     return problems
+
+
+def scan_ng_source(source: str) -> list[str]:
+    """Static gate over Phase 3 M3.1 source text (DMA/MMIO-write/stock-call free)."""
+    from kbase_ng_sim import safety
+
+    problems = [
+        _fmt_violation(v) for v in safety.scan_dma_primitives(source, stage="m3.1")
+    ]
+    stripped = safety.strip_c_comments_and_strings(source)
+    for rx, label in NG_FORBIDDEN_PATTERNS:
+        m = rx.search(stripped)
+        if m:
+            problems.append(f"{label}: {m.group(0)}")
+    return problems
+
+
+def check_ng_source() -> list[str]:
+    """Run the static gate over the Phase 3 M3.1 source."""
+    if not NG_SOURCE.exists():
+        return [f"static gate: missing source {NG_SOURCE}"]
+    source = NG_SOURCE.read_text(encoding="utf-8")
+    rel = NG_SOURCE.relative_to(REPO_ROOT)
+    return [f"static gate {rel}: {p}" for p in scan_ng_source(source)]
+
+
+def parse_mod_source_versions(source: str) -> dict[str, int]:
+    """Parse the ____versions[] initializer from kbase_ng.mod.c."""
+    out: dict[str, int] = {}
+    for m in MOD_VERSION_ENTRY_RE.finditer(source):
+        crc = int(m.group(1), 16)
+        name = m.group(2)
+        if name in out:
+            raise ValueError(f"duplicate __versions entry: {name}")
+        out[name] = crc
+    return out
+
+
+def check_ng_mod_source() -> list[str]:
+    """Verify kbase_ng.mod.c matches the frozen 45-entry CRC table."""
+    if not NG_MOD_SOURCE.exists():
+        return [f"static gate: missing source {NG_MOD_SOURCE}"]
+    try:
+        table = parse_mod_source_versions(
+            NG_MOD_SOURCE.read_text(encoding="utf-8")
+        )
+    except ValueError as exc:
+        return [f"modversion gate {NG_MOD_SOURCE.relative_to(REPO_ROOT)}: {exc}"]
+    if table != NG_VERSION_CRCS:
+        return [
+            f"modversion gate {NG_MOD_SOURCE.relative_to(REPO_ROOT)}: "
+            + _version_diff(table, NG_VERSION_CRCS)
+        ]
+    return []
 
 
 def check_hygiene() -> list[str]:
@@ -277,7 +589,12 @@ def check_hygiene() -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--module", type=Path, help="verify an aarch64 .ko ELF + imports")
+    ap.add_argument("--module", type=Path, help="verify a Phase 2 aarch64 .ko ELF + imports")
+    ap.add_argument(
+        "--ng-module",
+        type=Path,
+        help="verify a Phase 3 kbase_ng.ko ELF + imports/__versions/metadata",
+    )
     ap.add_argument("--skip-static", action="store_true", help="skip C source static gate")
     ap.add_argument("--skip-hygiene", action="store_true", help="skip repo hygiene")
     args = ap.parse_args(argv)
@@ -285,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     problems: list[str] = []
     if not args.skip_static:
         problems.extend(check_stub_source())
+        problems.extend(check_ng_source())
+        problems.extend(check_ng_mod_source())
     if not args.skip_hygiene:
         problems.extend(check_hygiene())
     if args.module is not None:
@@ -292,6 +611,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ci_checks: module not found: {args.module}", file=sys.stderr)
             return 2
         problems.extend(check_module(args.module))
+    if args.ng_module is not None:
+        if not args.ng_module.exists():
+            print(f"ci_checks: ng module not found: {args.ng_module}", file=sys.stderr)
+            return 2
+        problems.extend(check_ng_module(args.ng_module))
 
     if problems:
         print(f"ci_checks: FAIL ({len(problems)} problem(s))")
@@ -301,6 +625,10 @@ def main(argv: list[str] | None = None) -> int:
     print("ci_checks: PASS")
     if not args.skip_static:
         print("  static gate: build/phase2/kbase_ng_stub.c clean (no forbidden primitives)")
+        print(
+            "  static gate: build/phase3/kbase_ng.c clean; "
+            "build/phase3/kbase_ng.mod.c matches frozen 45-entry __versions table"
+        )
     if not args.skip_hygiene:
         files = gh_sync.collect_public_files(REPO_ROOT)
         print(f"  hygiene: {len(files)} public files in sync scope, no secrets/artifacts/confidential ids")
@@ -309,6 +637,13 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  module: {args.module} ELF64-LE ET_REL EM_AARCH64, "
             f"{len(elf['undef'])} undefined imports, allowlist OK"
+        )
+    if args.ng_module is not None:
+        elf = parse_elf64(args.ng_module.read_bytes())
+        print(
+            f"  ng module: {args.ng_module} ELF64-LE ET_REL EM_AARCH64, "
+            f"{len(elf['undef'])} undefined imports exact-match, "
+            f"{len(NG_VERSION_CRCS)} __versions CRCs OK"
         )
     return 0
 

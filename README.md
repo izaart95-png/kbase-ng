@@ -5,13 +5,18 @@ on vivo iQOO I2404i (MediaTek MT6878, Mali-G615 MC2 r1p3, GPU ID `0xB8A3`), targ
 kbase r44p1 ABI parity. Vendor substrate modules, GPU userspace DDK, and boot chain stay
 untouched; only kbase is replaced.
 
-## Current stage: Phase 3 M3.0 — host-only, zero device risk
+## Current stage: Phase 3 M3.1 — host-only implementation and static gates
 
 The phone is a single locked-bootloader device with irreplaceable data and the Mali GPU has
 no system IOMMU. All current work is therefore **host-only**: pure Python simulation, static
 gates, build verification, and GitHub Actions CI. No GPU MMIO, DMA, firmware load, or device
 mutation runs on the phone until the DMA safety gate (D18/D19) is satisfied and the operator
 approves each device action.
+
+M3.1 (non-DMA kbase core + query ioctls) is implemented in `build/phase3/kbase_ng.c`,
+built and verified on the host (`build/phase3/build_ng.sh`), and statically checked in CI.
+It has not been run on the device yet; the device drill remains gated on explicit operator
+permission (D11) and is independent of the pending DMA gate (D19).
 
 Read `soul.md` for the binding order: device persistence > permission/gate > host-first
 proof > evidence > mission. Detailed design records, reverse-engineering notes, device logs,
@@ -43,10 +48,13 @@ This repository is published as a curated public subset:
 - `framework/` — host-only simulation and static verification (see `framework/README.md`).
 - `build/phase2/` — accepted driver-handover stub source (`kbase_ng_stub.c`) + pinned build
   recipe and metadata (no prebuilt `.ko`).
+- `build/phase3/` — M3.1 non-DMA core/query driver source (`kbase_ng.c`), metadata and
+  pinned build recipe (no prebuilt `.ko`; device-untested host build only).
 - `tools/gh_sync.py`, `tools/ci_checks.py` — REST sync helper and CI static gates.
 - `ci/` — pinned GPL kernel headers archive for the CI cross-build.
-- `.github/workflows/ci.yml` — GitHub Actions: framework tests + aarch64 kernel module build
-  (cross-compiled with clang-17; no device job, no secrets in CI).
+- `.github/workflows/ci.yml` — GitHub Actions: framework tests + aarch64 kernel module builds
+  for the Phase 2 stub and Phase 3 M3.1 module (cross-compiled with clang-17; no device job,
+  no secrets in CI).
 - `README.md`, `soul.md`, `.gitignore`.
 
 Device identifiers, logs, reverse-engineering dumps, symbol tables, and specs stay local and

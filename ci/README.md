@@ -13,14 +13,21 @@ Phase 2 build recipe in `build/phase2/build_stub.sh`).
 - License: GPL-2.0 (kernel headers; UAPI parts Linux-syscall-note)
 - No device secrets, no keys, no vendor userspace binaries.
 
-The CI `kernel-module-build` job extracts this archive and builds
-`build/phase2/kbase_ng_stub.c` with:
+The CI `kernel-module-build` job extracts this archive and builds both modules
+with the pinned toolchain:
 
 ```
 KBASE_TC=/usr/lib/llvm-17 KBASE_TC_EXTRA_LIB="" \
 KBASE_KH="$PWD/kheaders" KBASE_GCC=aarch64-linux-gnu-gcc \
 OUT_DIR="$PWD/out" bash build/phase2/build_stub.sh
+
+KBASE_TC=/usr/lib/llvm-17 KBASE_TC_EXTRA_LIB="" \
+KBASE_KH="$PWD/kheaders" KBASE_GCC=aarch64-linux-gnu-gcc \
+OUT_DIR="$PWD/out-ng" bash build/phase3/build_ng.sh
 ```
 
-`build/phase2/build_stub.sh` keeps the original local paths as defaults, so the
-host build recipe is unchanged unless the `KBASE_*` overrides are set.
+Then `python3 tools/ci_checks.py --module out/kbase_ng_stub.ko --ng-module
+out-ng/kbase_ng.ko` verifies the ELF identity, the frozen import allowlists, and the
+45-entry `__versions` CRC table. `build/phase2/build_stub.sh` and
+`build/phase3/build_ng.sh` keep the original local paths as defaults, so the host
+build recipe is unchanged unless the `KBASE_*` overrides are set.

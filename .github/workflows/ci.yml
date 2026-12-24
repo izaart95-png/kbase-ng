@@ -61,5 +61,14 @@ jobs:
           OUT_DIR: ${{ github.workspace }}/out
         run: bash build/phase2/build_stub.sh
 
-      - name: Verify ELF and import allowlist
-        run: python3 tools/ci_checks.py --module out/kbase_ng_stub.ko
+      - name: Build Phase 3 M3.1 module
+        env:
+          KBASE_TC: /usr/lib/llvm-17
+          KBASE_TC_EXTRA_LIB: ""
+          KBASE_KH: ${{ github.workspace }}/kheaders
+          KBASE_GCC: aarch64-linux-gnu-gcc
+          OUT_DIR: ${{ github.workspace }}/out-ng
+        run: bash build/phase3/build_ng.sh
+
+      - name: Verify ELF, import allowlists and modversions CRCs
+        run: python3 tools/ci_checks.py --module out/kbase_ng_stub.ko --ng-module out-ng/kbase_ng.ko

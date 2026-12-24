@@ -43,6 +43,8 @@ EXCLUDE_DIRS = {
 EXCLUDE_PREFIXES = (
     "build/phase2/out/",
     "build/phase2/quarantine/",
+    "build/phase3/out/",
+    "build/phase3/quarantine/",
     "build/phase1/out/",
 )
 EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".ko", ".o", ".mod.o", ".swp", ".swo")
@@ -53,7 +55,13 @@ SECRET_RE = re.compile(rb"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho
 # Curated public scope. Only these paths may ever be pushed to the public repo;
 # local logs, analysis dumps, symbol tables, specs, and device evidence stay local.
 PUBLIC_ROOT_FILES = {"README.md", "soul.md", ".gitignore"}
-PUBLIC_DIR_PREFIXES = ("framework/", "build/phase2/", "ci/", ".github/workflows/")
+PUBLIC_DIR_PREFIXES = (
+    "framework/",
+    "build/phase2/",
+    "build/phase3/",
+    "ci/",
+    ".github/workflows/",
+)
 PUBLIC_TOOL_FILES = {"tools/gh_sync.py", "tools/ci_checks.py"}
 CONFIDENTIAL_PATTERNS = (
     # Split literal so the scanner source itself never contains the serial value.
