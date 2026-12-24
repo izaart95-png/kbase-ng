@@ -1,0 +1,15 @@
+# Local secrets and device pulls — never sync to GitHub.
+.env
+.env.*
+artifacts/
+locks/
+worklog/
+__pycache__/
+*.pyc
+*.pyo
+*.ko
+*.o
+*.mod.o
+build/**/out/
+build/**/quarantine/
+.gh-sync*
