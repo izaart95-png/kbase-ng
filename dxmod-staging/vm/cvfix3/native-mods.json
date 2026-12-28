@@ -1,0 +1,10 @@
+{
+  "libraries": [
+    {
+      "file": "libcoopvoice.so",
+      "sha256": "d8d70db8d9a37ce491f45d96cb2b50951cab9c4a13b0ce16226ba12b7baff6a3",
+      "mod": "coopvoice",
+      "identity": "e8f7d1528fd3384287110e52b62f770e0bae0df6 coopvoice 1.4.2 1.99.1 44a8ad2d405614131c5d79f6b5c88e0ee13633905375925de7711b6cfae8b862 none unwind"
+    }
+  ]
+}
