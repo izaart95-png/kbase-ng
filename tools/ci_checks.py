@@ -8,13 +8,13 @@ Runs the checks that GitHub Actions invokes after the unit tests:
      framework/kbase_ng_sim/safety.py: no DMA/firmware/MMU/MCU-enable/doorbell/
      request_irq primitives, no MMIO writes, no stock-internal substrate calls.
   2. Phase 3 modversion metadata gate: `build/phase3/kbase_ng.mod.c` CRC table must
-     match the frozen 45-entry table in this file.
+     match the frozen 50-entry table in this file.
   3. Repository hygiene + secret scan over the exact sync scope of tools/gh_sync.py
      (no .env, no token patterns, no binaries/artifacts, no caches).
   4. Optional (`--module PATH`): verify an aarch64 relocatable Phase 2 stub module
      ELF and that its undefined imports are a subset of the frozen Phase 2 allowlist.
   5. Optional (`--ng-module PATH`): verify the Phase 3 kbase_ng.ko ELF, exact
-     undefined-import allowlist (44 symbols), exact 45-entry __versions CRC table,
+     undefined-import allowlist (49 symbols), exact 50-entry __versions CRC table,
      and module metadata (name/vermagic/license).
 
 Exit code 0 = all checks passed, 1 = violations found, 2 = usage/IO error.
@@ -95,8 +95,8 @@ NG_ALLOWED_IMPORTS = frozenset(
         "get_device",
         "gic_nonsecure_priorities",
         "gpufreq_bringup",
-        "gpufreq_get_freq_by_idx",
         "gpufreq_get_shader_present",
+        "gpufreq_get_working_table",
         "gpufreq_power_control",
         "gpufreq_power_ctrl_enable",
         "ioremap_prot",
@@ -104,11 +104,15 @@ NG_ALLOWED_IMPORTS = frozenset(
         "kfree",
         "kmalloc_caches",
         "kmalloc_trace",
+        "kthread_create_on_node",
+        "kthread_should_stop",
+        "kthread_stop",
         "ktime_get_raw_ts64",
         "log_post_read_mmio",
         "log_read_mmio",
         "misc_deregister",
         "misc_register",
+        "msleep",
         "mtk_notify_gpu_power_change",
         "mutex_lock",
         "mutex_unlock",
@@ -119,16 +123,22 @@ NG_ALLOWED_IMPORTS = frozenset(
         "scnprintf",
         "sysfs_create_group",
         "sysfs_remove_group",
+        "wake_up_process",
     }
 )
 
-# Frozen __versions table for kbase_ng.ko (44 imports + module_layout); CRCs
+# Frozen __versions table for kbase_ng.ko (49 imports + module_layout); CRCs
 # reconciled against the target kernel/stock module versions. Mirrors
 # build/phase3/kbase_ng.mod.c and is checked against both the source and the
 # built ELF in CI.
 NG_VERSION_CRCS = {
     "module_layout": 0xEA759D7F,
     "_printk": 0x92997ED8,
+    "kthread_create_on_node": 0xB0F4AB9F,
+    "wake_up_process": 0x73E2BCF1,
+    "kthread_stop": 0x4FA9AE5C,
+    "kthread_should_stop": 0xB3F7646E,
+    "msleep": 0xF9A482F9,
     "__platform_driver_register": 0x894C433A,
     "platform_driver_unregister": 0xE1B15563,
     "platform_get_resource": 0xDF05713C,
@@ -142,7 +152,7 @@ NG_VERSION_CRCS = {
     "gpufreq_power_ctrl_enable": 0xEA926B14,
     "gpufreq_power_control": 0xF43C8E9E,
     "gpufreq_get_shader_present": 0x82667F4D,
-    "gpufreq_get_freq_by_idx": 0x686D006D,
+    "gpufreq_get_working_table": 0xD11990B4,
     "mtk_notify_gpu_power_change": 0x06A043BA,
     "ged_dvfs_gpu_clock_switch_notify": 0xCCA965AD,
     "misc_register": 0x06987AEB,
@@ -532,7 +542,7 @@ def parse_mod_source_versions(source: str) -> dict[str, int]:
 
 
 def check_ng_mod_source() -> list[str]:
-    """Verify kbase_ng.mod.c matches the frozen 45-entry CRC table."""
+    """Verify kbase_ng.mod.c matches the frozen 50-entry CRC table."""
     if not NG_MOD_SOURCE.exists():
         return [f"static gate: missing source {NG_MOD_SOURCE}"]
     try:
@@ -627,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
         print("  static gate: build/phase2/kbase_ng_stub.c clean (no forbidden primitives)")
         print(
             "  static gate: build/phase3/kbase_ng.c clean; "
-            "build/phase3/kbase_ng.mod.c matches frozen 45-entry __versions table"
+            "build/phase3/kbase_ng.mod.c matches frozen 50-entry __versions table"
         )
     if not args.skip_hygiene:
         files = gh_sync.collect_public_files(REPO_ROOT)

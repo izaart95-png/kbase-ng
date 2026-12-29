@@ -156,8 +156,8 @@ class CiChecksTests(unittest.TestCase):
 
     def test_ng_mod_source_crc_table_matches(self):
         self.assertEqual(ci_checks.check_ng_mod_source(), [])
-        self.assertEqual(len(ci_checks.NG_VERSION_CRCS), 45)
-        self.assertEqual(len(ci_checks.NG_ALLOWED_IMPORTS), 44)
+        self.assertEqual(len(ci_checks.NG_VERSION_CRCS), 50)
+        self.assertEqual(len(ci_checks.NG_ALLOWED_IMPORTS), 49)
         self.assertEqual(
             set(ci_checks.NG_VERSION_CRCS) - {"module_layout"},
             set(ci_checks.NG_ALLOWED_IMPORTS),

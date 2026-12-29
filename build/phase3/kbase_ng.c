@@ -5,9 +5,15 @@
  *
  * Binds the Mali platform device when the stock driver is unbound, records IRQ
  * virqs without requesting them, powers the GPU through the MTK substrate
- * wrapper subset, reads the configuration registers once, builds the stock
- * 723-byte GPU property buffer plus the gpuinfo sysfs attribute, registers its
- * own mali%d misc device, and implements the r44p1 query ioctl subset.
+ * wrapper subset (Stage-C-proven synchronous probe path), reads the
+ * configuration registers once, builds the stock 723-byte GPU property buffer
+ * plus the gpuinfo sysfs attribute, registers its own mali%d misc device, and
+ * implements the r44p1 query ioctl subset.
+ *
+ * Probe hardens the host-safe path with kmsg breadcrumbs around every stage
+ * and vendor call, runs synchronously in the caller context
+ * (PROBE_FORCE_SYNCHRONOUS), and derives gpu_freq_khz_max from the shared
+ * working OPP table (pure read) instead of the gpufreq_get_freq_by_idx IPI.
  *
  * No register writes, no IRQ handlers, no MMIO mapping beyond the config
  * window, no DMA, no firmware load.  Cached properties need no continuous
@@ -42,13 +48,16 @@
 #include <linux/stddef.h>
 #include <linux/limits.h>
 #include <linux/list.h>
+#include <linux/kthread.h>
+#include <linux/delay.h>
+#include <linux/err.h>
 
 /* MTK vendor exports (owners: mtk_gpufreq_wrapper, mtk_gpu_hal, ged). */
 extern unsigned int gpufreq_bringup(void);
 extern unsigned int gpufreq_power_ctrl_enable(void);
 extern int gpufreq_power_control(int power_state);
 extern unsigned int gpufreq_get_shader_present(void);
-extern unsigned int gpufreq_get_freq_by_idx(unsigned int target, int oppidx);
+extern const u32 *gpufreq_get_working_table(unsigned int target);
 extern void mtk_notify_gpu_power_change(int power_state);
 extern void ged_dvfs_gpu_clock_switch_notify(unsigned int state);
 
@@ -96,7 +105,7 @@ enum {
 #define NG_GPU_ID_MINOR_MASK		0x0FF0U
 #define NG_GPU_ID_MINOR_SHIFT		4
 #define NG_GPU_FEATURES_MIN_GPU_ID	0xB8520000U
-#define NG_COHERENCY_NONE_BIT		0x80000000U
+#define NG_COHERENCY_NONE		0x1fU
 
 #define NG_MAX_JOB_SLOTS		16
 #define NG_NUM_TEXTURE_FEATURES		4
@@ -403,6 +412,185 @@ static LIST_HEAD(kbase_ng_dev_list);
 static DEFINE_MUTEX(kbase_ng_dev_lock);
 static int kbase_ng_dev_nr;
 
+/*
+ * Crash-survivable probe breadcrumbs.  console-ramoops is only a small ring;
+ * a probe hang outlives it because the charger/thermal messages overwrite the
+ * original probe lines.  A helper kthread therefore reprints the current
+ * stage to kmsg every 100 ms so the last stage is still in the console ring
+ * when the watchdog resets the board.  The same stage id is also printed at
+ * each transition for boards where kmsg survives intact.
+ *
+ * Attempt 6 proved that the probe caller (insmod task) cannot call printk
+ * after ng_gpuprops_populate_buffer(): its first post-populate _printk hung
+ * forever while the ngbrd kthread kept printing.  Therefore the stage/detail
+ * atomics are always updated, but ng_brd_mark() stops printing once
+ * ng_brd_quiesce() is called just before populate.  The ngbrd kthread (which
+ * never called populate and is proven to print safely) emits transition
+ * lines, keepalives, and a final state line on exit.
+ */
+#define NG_BRD_PERIOD_MS 100
+
+enum ng_brd_stage {
+	NG_BRD_NONE = 0,
+	NG_BRD_PROBE_ENTER,
+	NG_BRD_ALLOC,
+	NG_BRD_RESOURCE,
+	NG_BRD_WINDOW,
+	NG_BRD_IOREMAP,
+	NG_BRD_IRQ,
+	NG_BRD_VENDOR_BRINGUP,
+	NG_BRD_VENDOR_POWER_CTRL_ENABLE,
+	NG_BRD_POWER_ON_ENTER,
+	NG_BRD_POWER_ON_SKIP,
+	NG_BRD_VENDOR_POWER_ON,
+	NG_BRD_VENDOR_GED_ON,
+	NG_BRD_VENDOR_GPU_ACTIVE_ON,
+	NG_BRD_POWER_ON_DONE,
+	NG_BRD_PROPS_ENTER,
+	NG_BRD_PROP_READ_REG,
+	NG_BRD_VENDOR_SHADER_PRESENT,
+	NG_BRD_PROPS_DONE,
+	NG_BRD_POWER_OFF_ENTER,
+	NG_BRD_POWER_OFF_SKIP,
+	NG_BRD_VENDOR_GPU_ACTIVE_OFF,
+	NG_BRD_VENDOR_GED_OFF,
+	NG_BRD_VENDOR_POWER_OFF,
+	NG_BRD_POWER_OFF_DONE,
+	NG_BRD_VENDOR_WORKING_TABLE,
+	NG_BRD_CALCULATE,
+	NG_BRD_POPULATE,
+	NG_BRD_REGISTER,
+	NG_BRD_SYSFS,
+	NG_BRD_MISC_REGISTER,
+	NG_BRD_PROBE_DONE,
+	NG_BRD_IDLE,
+	NG_BRD_COUNT
+};
+
+static const char * const ng_brd_names[NG_BRD_COUNT] = {
+	[NG_BRD_NONE] = "none",
+	[NG_BRD_PROBE_ENTER] = "probe_enter",
+	[NG_BRD_ALLOC] = "alloc",
+	[NG_BRD_RESOURCE] = "resource",
+	[NG_BRD_WINDOW] = "window",
+	[NG_BRD_IOREMAP] = "ioremap",
+	[NG_BRD_IRQ] = "irq",
+	[NG_BRD_VENDOR_BRINGUP] = "vendor_bringup",
+	[NG_BRD_VENDOR_POWER_CTRL_ENABLE] = "vendor_power_ctrl_enable",
+	[NG_BRD_POWER_ON_ENTER] = "power_on_enter",
+	[NG_BRD_POWER_ON_SKIP] = "power_on_skip",
+	[NG_BRD_VENDOR_POWER_ON] = "vendor_power_control_on",
+	[NG_BRD_VENDOR_GED_ON] = "vendor_ged_on",
+	[NG_BRD_VENDOR_GPU_ACTIVE_ON] = "vendor_gpu_active_on",
+	[NG_BRD_POWER_ON_DONE] = "power_on_done",
+	[NG_BRD_PROPS_ENTER] = "props_enter",
+	[NG_BRD_PROP_READ_REG] = "prop_read_reg",
+	[NG_BRD_VENDOR_SHADER_PRESENT] = "vendor_shader_present",
+	[NG_BRD_PROPS_DONE] = "props_done",
+	[NG_BRD_POWER_OFF_ENTER] = "power_off_enter",
+	[NG_BRD_POWER_OFF_SKIP] = "power_off_skip",
+	[NG_BRD_VENDOR_GPU_ACTIVE_OFF] = "vendor_gpu_active_off",
+	[NG_BRD_VENDOR_GED_OFF] = "vendor_ged_off",
+	[NG_BRD_VENDOR_POWER_OFF] = "vendor_power_control_off",
+	[NG_BRD_POWER_OFF_DONE] = "power_off_done",
+	[NG_BRD_VENDOR_WORKING_TABLE] = "vendor_working_table",
+	[NG_BRD_CALCULATE] = "calculate_props",
+	[NG_BRD_POPULATE] = "populate_buffer",
+	[NG_BRD_REGISTER] = "register_enter",
+	[NG_BRD_SYSFS] = "register_sysfs",
+	[NG_BRD_MISC_REGISTER] = "register_misc",
+	[NG_BRD_PROBE_DONE] = "probe_done",
+	[NG_BRD_IDLE] = "idle",
+};
+
+static atomic_t ng_brd_stage = ATOMIC_INIT(NG_BRD_NONE);
+static atomic_t ng_brd_detail = ATOMIC_INIT(0);
+static atomic_t ng_brd_quiet = ATOMIC_INIT(0);
+static atomic_t ng_brd_result = ATOMIC_INIT(0);
+static struct task_struct *ng_brd_task;
+
+static const char *ng_brd_name(unsigned int stage)
+{
+	if (stage < NG_BRD_COUNT && ng_brd_names[stage])
+		return ng_brd_names[stage];
+	return "unknown";
+}
+
+static void ng_brd_mark(enum ng_brd_stage stage, unsigned int detail)
+{
+	atomic_set(&ng_brd_detail, (int)detail);
+	atomic_set(&ng_brd_stage, (int)stage);
+	if (!atomic_read(&ng_brd_quiet))
+		pr_info("ngbrd: mark stage=%u name=%s detail=0x%x\n",
+			(unsigned int)stage, ng_brd_name(stage), detail);
+}
+
+/* Called immediately before populate: no printk from the probe caller after. */
+static void ng_brd_quiesce(void)
+{
+	atomic_set(&ng_brd_quiet, 1);
+}
+
+static int ng_brd_thread(void *unused)
+{
+	unsigned int last_stage = NG_BRD_COUNT;
+	unsigned int last_detail = 0;
+
+	(void)unused;
+
+	while (!kthread_should_stop()) {
+		unsigned int stage = (unsigned int)atomic_read(&ng_brd_stage);
+		unsigned int detail = (unsigned int)atomic_read(&ng_brd_detail);
+
+		if (stage != last_stage || detail != last_detail) {
+			pr_info("ngbrd: mark stage=%u name=%s detail=0x%x\n",
+				stage, ng_brd_name(stage), detail);
+			last_stage = stage;
+			last_detail = detail;
+		}
+		pr_info("ngbrd: keepalive stage=%u name=%s detail=0x%x\n",
+			stage, ng_brd_name(stage), detail);
+		msleep(NG_BRD_PERIOD_MS);
+	}
+
+	{
+		unsigned int stage = (unsigned int)atomic_read(&ng_brd_stage);
+		unsigned int detail = (unsigned int)atomic_read(&ng_brd_detail);
+
+		pr_info("ngbrd: final stage=%u name=%s detail=0x%x result=%d\n",
+			stage, ng_brd_name(stage), detail,
+			atomic_read(&ng_brd_result));
+	}
+	return 0;
+}
+
+static void ng_brd_start(void)
+{
+	struct task_struct *task;
+
+	if (ng_brd_task)
+		return;
+
+	task = kthread_create_on_node(ng_brd_thread, NULL, NUMA_NO_NODE,
+				      "ngbrd");
+	if (IS_ERR(task)) {
+		pr_warn("ngbrd: kthread_create failed rc=%ld\n", PTR_ERR(task));
+		return;
+	}
+	ng_brd_task = task;
+	wake_up_process(task);
+}
+
+static void ng_brd_stop(void)
+{
+	struct task_struct *task = ng_brd_task;
+
+	if (!task)
+		return;
+	ng_brd_task = NULL;
+	kthread_stop(task);
+}
+
 static u32 ng_popcount64(u64 v)
 {
 	u32 count = 0;
@@ -416,6 +604,7 @@ static u32 ng_popcount64(u64 v)
 
 static u32 ng_read_reg(struct kbase_ng_device *ngd, u32 offset)
 {
+	ng_brd_mark(NG_BRD_PROP_READ_REG, offset);
 	return readl(ngd->base + offset);
 }
 
@@ -425,6 +614,9 @@ static int ng_gpuprops_get_props(struct kbase_ng_device *ngd)
 	u32 lo, hi;
 	u64 force_shader_present;
 	unsigned int i;
+
+	dev_info(ngd->dev, "ngprobe: props read begin\n");
+	ng_brd_mark(NG_BRD_PROPS_ENTER, 0);
 
 	raw->gpu_id = ng_read_reg(ngd, NG_REG_GPU_ID);
 	if (raw->gpu_id == 0)
@@ -456,8 +648,15 @@ static int ng_gpuprops_get_props(struct kbase_ng_device *ngd)
 	raw->shader_present = ((u64)hi << 32) + lo;
 
 	force_shader_present = 0;
-	if (ngd->bringup == 0)
+	if (ngd->bringup == 0) {
+		dev_info(ngd->dev,
+			 "ngprobe: gpufreq_get_shader_present begin\n");
+		ng_brd_mark(NG_BRD_VENDOR_SHADER_PRESENT, 0);
 		force_shader_present = (u64)gpufreq_get_shader_present();
+		dev_info(ngd->dev,
+			 "ngprobe: gpufreq_get_shader_present=0x%x\n",
+			 (unsigned int)force_shader_present);
+	}
 
 	if (force_shader_present != 0 &&
 	    (force_shader_present != raw->shader_present) &&
@@ -499,10 +698,24 @@ static int ng_gpuprops_get_props(struct kbase_ng_device *ngd)
 		raw->gpu_features = 0;
 	}
 
-	raw->coherency_mode =
-		ng_read_reg(ngd, NG_REG_COHERENCY_FEATURES) |
-		NG_COHERENCY_NONE_BIT;
+	/*
+	 * Stock kbase_gpuprops_set_features() first stores
+	 * coherency_features | BIT(COHERENCY_NONE), then probe calls
+	 * kbase_device_coherency_init(), which overwrites
+	 * raw_props.coherency_mode with kbdev->system_coherency.  The
+	 * 13000000.mali DT node has neither "system-coherency" nor
+	 * "dma-coherent", so stock resolves to COHERENCY_NONE (31 = 0x1f).
+	 * Keep the COHERENCY_FEATURES read for read-order parity, but expose
+	 * the resolved coherency mode in the 723-byte property buffer.
+	 */
+	(void)ng_read_reg(ngd, NG_REG_COHERENCY_FEATURES);
+	raw->coherency_mode = NG_COHERENCY_NONE;
 	raw->core_features = ng_read_reg(ngd, NG_REG_CORE_FEATURES);
+
+	dev_info(ngd->dev,
+		 "ngprobe: props read done gpu_id=0x%x shader_present=0x%llx\n",
+		 raw->gpu_id, (unsigned long long)raw->shader_present);
+	ng_brd_mark(NG_BRD_PROPS_DONE, raw->gpu_id);
 
 	return 0;
 }
@@ -846,21 +1059,38 @@ static int ng_power_on(struct kbase_ng_device *ngd)
 {
 	int ret;
 
+	ng_brd_mark(NG_BRD_POWER_ON_ENTER, 0);
 	if (ngd->bringup != 0 || ngd->power_enable == 0) {
+		ng_brd_mark(NG_BRD_POWER_ON_SKIP, ngd->bringup);
+		dev_info(ngd->dev,
+			 "ngprobe: power_on skip bringup=%u ctrl_enable=%u\n",
+			 ngd->bringup, ngd->power_enable);
 		ngd->owned = false;
 		ngd->powered = true;
 		return 0;
 	}
 
+	dev_info(ngd->dev, "ngprobe: gpufreq_power_control(ON) begin\n");
+	ng_brd_mark(NG_BRD_VENDOR_POWER_ON, NG_GPU_PWR_ON);
 	ret = gpufreq_power_control(NG_GPU_PWR_ON);
+	dev_info(ngd->dev, "ngprobe: gpufreq_power_control(ON) ret=%d\n", ret);
 	if (ret < 0)
 		return ret;
 
-	ged_dvfs_gpu_clock_switch_notify(NG_GED_POWER_ON);
-	mtk_notify_gpu_power_change(1);
-
 	ngd->owned = true;
 	ngd->powered = true;
+
+	dev_info(ngd->dev,
+		 "ngprobe: ged_dvfs_gpu_clock_switch_notify(ON) begin\n");
+	ng_brd_mark(NG_BRD_VENDOR_GED_ON, NG_GED_POWER_ON);
+	ged_dvfs_gpu_clock_switch_notify(NG_GED_POWER_ON);
+	dev_info(ngd->dev,
+		 "ngprobe: ged_dvfs_gpu_clock_switch_notify(ON) done\n");
+
+	dev_info(ngd->dev, "ngprobe: mtk_notify_gpu_power_change(1) begin\n");
+	ng_brd_mark(NG_BRD_VENDOR_GPU_ACTIVE_ON, 1);
+	mtk_notify_gpu_power_change(1);
+	dev_info(ngd->dev, "ngprobe: mtk_notify_gpu_power_change(1) done\n");
 	return 0;
 }
 
@@ -868,17 +1098,38 @@ static void ng_power_off(struct kbase_ng_device *ngd)
 {
 	int ret;
 
-	if (!ngd->owned || !ngd->powered)
+	ng_brd_mark(NG_BRD_POWER_OFF_ENTER, 0);
+	if (!ngd->owned || !ngd->powered) {
+		ng_brd_mark(NG_BRD_POWER_OFF_SKIP, 0);
+		if (ngd->owned || ngd->powered)
+			dev_info(ngd->dev,
+				 "ngprobe: power_off skip owned=%d powered=%d\n",
+				 ngd->owned, ngd->powered);
 		return;
+	}
 
+	dev_info(ngd->dev, "ngprobe: mtk_notify_gpu_power_change(0) begin\n");
+	ng_brd_mark(NG_BRD_VENDOR_GPU_ACTIVE_OFF, 0);
 	mtk_notify_gpu_power_change(0);
+	dev_info(ngd->dev, "ngprobe: mtk_notify_gpu_power_change(0) done\n");
+
+	dev_info(ngd->dev,
+		 "ngprobe: ged_dvfs_gpu_clock_switch_notify(OFF) begin\n");
+	ng_brd_mark(NG_BRD_VENDOR_GED_OFF, NG_GED_POWER_OFF);
 	ged_dvfs_gpu_clock_switch_notify(NG_GED_POWER_OFF);
+	dev_info(ngd->dev,
+		 "ngprobe: ged_dvfs_gpu_clock_switch_notify(OFF) done\n");
+
+	dev_info(ngd->dev, "ngprobe: gpufreq_power_control(OFF) begin\n");
+	ng_brd_mark(NG_BRD_VENDOR_POWER_OFF, NG_GPU_PWR_OFF);
 	ret = gpufreq_power_control(NG_GPU_PWR_OFF);
+	dev_info(ngd->dev, "ngprobe: gpufreq_power_control(OFF) ret=%d\n", ret);
 	if (ret < 0)
 		dev_warn(ngd->dev, "GPU power off failed ret=%d\n", ret);
 
 	ngd->powered = false;
 	ngd->owned = false;
+	ng_brd_mark(NG_BRD_POWER_OFF_DONE, (unsigned int)ret);
 }
 
 static const struct {
@@ -1403,11 +1654,14 @@ static int ng_probe_locked(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct kbase_ng_device *ngd;
 	struct resource *res;
+	const u32 *opp_table;
 	unsigned long long mem_start, mem_window;
 	unsigned int max_freq;
 	int ret;
 
 	dev_info(dev, "Kernel DDK version %s", "r44p1-01eac0");
+	dev_info(dev, "ngprobe: stage alloc\n");
+	ng_brd_mark(NG_BRD_ALLOC, (unsigned int)sizeof(*ngd));
 
 	ngd = kzalloc(sizeof(*ngd), GFP_KERNEL);
 	if (!ngd) {
@@ -1420,6 +1674,8 @@ static int ng_probe_locked(struct platform_device *pdev)
 	mutex_init(&ngd->pm_lock);
 	dev_set_drvdata(dev, ngd);
 
+	dev_info(dev, "ngprobe: stage regmap\n");
+	ng_brd_mark(NG_BRD_RESOURCE, 0);
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res) {
 		dev_err(dev, "Invalid register resource\n");
@@ -1429,6 +1685,7 @@ static int ng_probe_locked(struct platform_device *pdev)
 
 	mem_start = (unsigned long long)res->start;
 	mem_window = (unsigned long long)resource_size(res);
+	ng_brd_mark(NG_BRD_WINDOW, (unsigned int)mem_window);
 	if (mem_window < NG_MIN_REG_WINDOW) {
 		dev_err(dev,
 			"Insufficient register space (%llu bytes, need at least 0x%x)\n",
@@ -1437,6 +1694,8 @@ static int ng_probe_locked(struct platform_device *pdev)
 		goto err_free;
 	}
 
+	dev_info(dev, "ngprobe: stage ioremap/irq\n");
+	ng_brd_mark(NG_BRD_IOREMAP, (unsigned int)mem_start);
 	ngd->base = ioremap(res->start, resource_size(res));
 	if (!ngd->base) {
 		dev_err(dev, "Can't remap register window\n");
@@ -1444,6 +1703,7 @@ static int ng_probe_locked(struct platform_device *pdev)
 		goto err_free;
 	}
 
+	ng_brd_mark(NG_BRD_IRQ, 0);
 	ngd->irq_job = ng_get_irq_byname(pdev, "JOB", "job");
 	ngd->irq_mmu = ng_get_irq_byname(pdev, "MMU", "mmu");
 	ngd->irq_gpu = ng_get_irq_byname(pdev, "GPU", "gpu");
@@ -1465,38 +1725,74 @@ static int ng_probe_locked(struct platform_device *pdev)
 		goto err_unmap;
 	}
 
+	dev_info(dev, "ngprobe: stage gates\n");
+	ng_brd_mark(NG_BRD_VENDOR_BRINGUP, 0);
 	ngd->bringup = gpufreq_bringup();
+	ng_brd_mark(NG_BRD_VENDOR_POWER_CTRL_ENABLE, 0);
 	ngd->power_enable = gpufreq_power_ctrl_enable();
 	ngd->owned = false;
 	ngd->powered = false;
+	dev_info(dev, "ngprobe: bringup=%u ctrl_enable=%u\n",
+		 ngd->bringup, ngd->power_enable);
 
+	dev_info(dev, "ngprobe: stage power_on\n");
+	ng_brd_mark(NG_BRD_POWER_ON_ENTER, 0);
 	ret = ng_power_on(ngd);
+	dev_info(dev, "ngprobe: power_on ret=%d owned=%d powered=%d\n",
+		 ret, ngd->owned, ngd->powered);
+	ng_brd_mark(NG_BRD_POWER_ON_DONE, (unsigned int)ret);
 	if (ret < 0) {
 		dev_err(dev, "Power On Failed ret=%d\n", ret);
 		goto err_unmap;
 	}
 
+	dev_info(dev, "ngprobe: stage props_read\n");
+	ng_brd_mark(NG_BRD_PROPS_ENTER, 0);
 	ret = ng_gpuprops_get_props(ngd);
+	dev_info(dev, "ngprobe: props_read ret=%d\n", ret);
 	if (ret) {
 		dev_err(dev, "Failed to read GPU properties ret=%d\n", ret);
 		goto err_power_off;
 	}
 
+	dev_info(dev, "ngprobe: stage power_off\n");
+	ng_brd_mark(NG_BRD_POWER_OFF_ENTER, 0);
 	ng_power_off(ngd);
+	dev_info(dev, "ngprobe: power_off done owned=%d powered=%d\n",
+		 ngd->owned, ngd->powered);
 
-	max_freq = gpufreq_get_freq_by_idx(NG_TARGET_DEFAULT, 0);
+	dev_info(dev, "ngprobe: stage working_table\n");
+	ng_brd_mark(NG_BRD_VENDOR_WORKING_TABLE, NG_TARGET_DEFAULT);
+	opp_table = gpufreq_get_working_table(NG_TARGET_DEFAULT);
+	max_freq = opp_table ? opp_table[0] : 0;
+	dev_info(dev, "ngprobe: working_table freq0=%u\n", max_freq);
+	ng_brd_mark(NG_BRD_CALCULATE, 0);
 	ng_gpuprops_calculate_props(ngd);
 	ngd->props.core_props.gpu_freq_khz_max =
 		max_freq ? max_freq : NG_GPU_FREQ_KHZ_MAX_DEFAULT;
+	dev_info(dev, "ngprobe: gpu_freq_khz_max=%u\n",
+		 ngd->props.core_props.gpu_freq_khz_max);
 	ngd->gpu_id = ngd->props.raw_props.gpu_id;
 	ngd->num_cores = ng_popcount64(ngd->props.raw_props.shader_present);
 
+	dev_info(dev, "ngprobe: stage populate\n");
+	ng_brd_mark(NG_BRD_POPULATE, 0);
+	/*
+	 * Attempt 6 stalled inside the first insmod-context printk after
+	 * populate, while the ngbrd kthread kept printing.  From here on the
+	 * probe caller only updates the atomic breadcrumbs; the kthread prints
+	 * transitions, keepalives, and the final state.
+	 */
+	ng_brd_quiesce();
 	ret = ng_gpuprops_populate_buffer(ngd);
 	if (ret) {
-		dev_err(dev, "GPU property population failed\n");
+		ng_brd_mark(NG_BRD_POPULATE, (unsigned int)ret);
 		goto err_unmap;
 	}
+	/* Post-populate breadcrumb: stage stays 27, detail records completion. */
+	ng_brd_mark(NG_BRD_POPULATE, NG_PROP_BUFFER_SIZE);
 
+	ng_brd_mark(NG_BRD_REGISTER, 0);
 	scnprintf(ngd->mdev_name, sizeof(ngd->mdev_name), "mali%d",
 		  kbase_ng_dev_nr);
 	ngd->mdev.minor = MISC_DYNAMIC_MINOR;
@@ -1505,9 +1801,10 @@ static int ng_probe_locked(struct platform_device *pdev)
 	ngd->mdev.mode = 0666;
 	ngd->mdev.parent = get_device(dev);
 
+	ng_brd_mark(NG_BRD_SYSFS, 0);
 	ret = sysfs_create_group(&dev->kobj, &ng_attr_group);
 	if (ret) {
-		dev_err(dev, "SysFS group creation failed\n");
+		ng_brd_mark(NG_BRD_SYSFS, (unsigned int)ret);
 		put_device(dev);
 		ngd->mdev.parent = NULL;
 		goto err_unmap;
@@ -1517,9 +1814,10 @@ static int ng_probe_locked(struct platform_device *pdev)
 	list_add_tail(&ngd->entry, &kbase_ng_dev_list);
 	mutex_unlock(&kbase_ng_dev_lock);
 
+	ng_brd_mark(NG_BRD_MISC_REGISTER, 0);
 	ret = misc_register(&ngd->mdev);
 	if (ret) {
-		dev_err(dev, "Misc device registration failed\n");
+		ng_brd_mark(NG_BRD_MISC_REGISTER, (unsigned int)ret);
 		mutex_lock(&kbase_ng_dev_lock);
 		list_del_init(&ngd->entry);
 		mutex_unlock(&kbase_ng_dev_lock);
@@ -1530,7 +1828,6 @@ static int ng_probe_locked(struct platform_device *pdev)
 	}
 	ngd->misc_registered = true;
 
-	dev_info(dev, "Probed as %s\n", dev_name(ngd->mdev.this_device));
 	kbase_ng_dev_nr++;
 	return 0;
 
@@ -1551,9 +1848,21 @@ static int ng_probe(struct platform_device *pdev)
 {
 	int ret;
 
+	ng_brd_mark(NG_BRD_PROBE_ENTER, 0);
+	ng_brd_start();
 	mutex_lock(&kbase_ng_probe_lock);
 	ret = ng_probe_locked(pdev);
 	mutex_unlock(&kbase_ng_probe_lock);
+	/*
+	 * On success record probe_done; on failure keep the failing stage that
+	 * ng_probe_locked left in the atomic breadcrumb.  The final line is
+	 * printed by the ngbrd kthread inside ng_brd_stop(), never by the
+	 * insmod task after populate.
+	 */
+	if (ret == 0)
+		ng_brd_mark(NG_BRD_PROBE_DONE, 0);
+	atomic_set(&ng_brd_result, ret);
+	ng_brd_stop();
 	return ret;
 }
 
@@ -1615,7 +1924,7 @@ static struct platform_driver ng_driver = {
 	.driver = {
 		.name = "kbase_ng",
 		.of_match_table = of_match_ptr(ng_of_match),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 };
 

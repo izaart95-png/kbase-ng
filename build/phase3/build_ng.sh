@@ -2,7 +2,11 @@
 # build_ng.sh - build kbase_ng.ko (host-side, clang 17, no device access).
 # Output: ${OUT_DIR:-/tmp/opencode/phase3/module}/kbase_ng.ko
 # Recipe pinned by Phase 1 gate (KCFI/PAC/SSP sysreg SP_EL0 offset 1592, no SCS,
-# module.lds PLT sections), identical to build/phase2/build_stub.sh.
+# module.lds PLT sections), identical to build/phase2/build_stub.sh except for
+# -ffixed-x18: target CONFIG_SHADOW_CALL_STACK=y makes the kernel reserve x18
+# (dynamic SCS uses it as scs_sp) and arch/arm64/Makefile adds -ffixed-x18 to
+# all kernel/module CFLAGS. Without it clang allocates x18 and corrupts the
+# live shadow call stack pointer.
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,6 +53,7 @@ CFLAGS=(
 	"${INCLUDES[@]}"
 	-fsanitize=kcfi
 	-mbranch-protection=pac-ret
+	-ffixed-x18
 	-fstack-protector-strong
 	-mstack-protector-guard=sysreg
 	-mstack-protector-guard-reg=sp_el0
