@@ -1,0 +1,17 @@
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+echo "C5-BOOT: uname=$(uname -a)"
+echo "C5-BOOT: cmdline=$(cat /proc/cmdline)"
+echo "C5-BOOT: dt_compat=$(cat /proc/device-tree/compatible 2>/dev/null | /bin/busybox tr '\0' ' ')"
+echo "C5-BOOT: mali_node=$(ls /proc/device-tree/mali@13000000 2>/dev/null | /bin/busybox tr '\n' ' ')"
+echo "C5-BOOT: try insmod c5_test"
+insmod /c5_test.ko 2>&1 && echo "C5-BOOT: c5_test insmod OK" || echo "C5-BOOT: c5_test insmod FAILED"
+echo "C5-BOOT: modules=$(cat /proc/modules)"
+dmesg | /bin/busybox grep -a "C5-TEST:" | tail -800
+echo "C5-BOOT: try rmmod c5_test"
+rmmod c5_test 2>&1 && echo "C5-BOOT: rmmod OK" || echo "C5-BOOT: rmmod FAILED"
+dmesg | /bin/busybox grep -aE "C5-TEST: (RESULT|REMOVE)|c5_test" | tail -20
+echo "C5-BOOT: done"
+poweroff -f

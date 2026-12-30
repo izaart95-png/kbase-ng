@@ -1,0 +1,79 @@
+--- hw/arm/virt.c	2024-03-04 17:48:15.000000000 +0000
++++ /opt/qemu-8.2.2/hw/arm/virt.c	2026-12-29 12:08:46.803880984 +0000
+@@ -80,6 +80,7 @@
+ #include "hw/virtio/virtio-md-pci.h"
+ #include "hw/virtio/virtio-iommu.h"
+ #include "hw/char/pl011.h"
++#include "hw/misc/mali_mt6878.h"
+ #include "qemu/guest-random.h"
+ 
+ #define DEFINE_VIRT_MACHINE_LATEST(major, minor, latest) \
+@@ -250,6 +251,60 @@
+     qemu_fdt_setprop(ms->fdt, node, "rng-seed", seed.rng, sizeof(seed.rng));
+ }
+ 
++/* Kbase-NG Option C: MediaTek MT6878 Mali-G615 MC2 device */
++#define VIRT_MALI_MT6878_BASE 0x13000000ULL
++#define VIRT_MALI_MT6878_SIZE 0x480000ULL
++#define VIRT_MALI_MT6878_IRQ  176 /* SPIs 176..180 */
++#define VIRT_MALI_MT6878_NUM_IRQS 5
++
++static void create_mali_mt6878(const VirtMachineState *vms)
++{
++    MachineState *ms = MACHINE(vms);
++    const char compat[] = "mediatek,mali\0arm,mali-valhall";
++    const char irqnames[] = "JOB\0MMU\0GPU\0EVENT\0PWR";
++    const char *tracefile = getenv("MALI_TRACE_FILE");
++    DeviceState *dev;
++    SysBusDevice *s;
++    char *nodename;
++    int i;
++
++    dev = qdev_new(TYPE_MALI_MT6878);
++    if (tracefile && *tracefile) {
++        object_property_set_str(OBJECT(dev), "tracefile", tracefile,
++                                &error_fatal);
++    }
++    s = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(s, &error_fatal);
++    /* Priority 1: overlay the virt PCIe MMIO alias that covers 0x10000000..0x3eff0000 */
++    sysbus_mmio_map_overlap(s, 0, VIRT_MALI_MT6878_BASE, 1);
++    for (i = 0; i < VIRT_MALI_MT6878_NUM_IRQS; i++) {
++        sysbus_connect_irq(s, i, qdev_get_gpio_in(vms->gic,
++                                                  VIRT_MALI_MT6878_IRQ + i));
++    }
++
++    nodename = g_strdup_printf("/mali@%" PRIx64,
++                               (uint64_t)VIRT_MALI_MT6878_BASE);
++    qemu_fdt_add_subnode(ms->fdt, nodename);
++    qemu_fdt_setprop(ms->fdt, nodename, "compatible", compat, sizeof(compat));
++    qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg",
++                                 2, VIRT_MALI_MT6878_BASE,
++                                 2, VIRT_MALI_MT6878_SIZE);
++    qemu_fdt_setprop_cells(ms->fdt, nodename, "interrupts",
++                           GIC_FDT_IRQ_TYPE_SPI, VIRT_MALI_MT6878_IRQ,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_SPI, VIRT_MALI_MT6878_IRQ + 1,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_SPI, VIRT_MALI_MT6878_IRQ + 2,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_SPI, VIRT_MALI_MT6878_IRQ + 3,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI,
++                           GIC_FDT_IRQ_TYPE_SPI, VIRT_MALI_MT6878_IRQ + 4,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    qemu_fdt_setprop(ms->fdt, nodename, "interrupt-names",
++                     irqnames, sizeof(irqnames));
++    g_free(nodename);
++}
++
+ static void create_fdt(VirtMachineState *vms)
+ {
+     MachineState *ms = MACHINE(vms);
+@@ -2266,6 +2321,7 @@
+     virt_flash_fdt(vms, sysmem, secure_sysmem ?: sysmem);
+ 
+     create_gic(vms, sysmem);
++    create_mali_mt6878(vms);
+ 
+     virt_cpu_post_init(vms, sysmem);
+ 

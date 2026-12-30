@@ -38,6 +38,8 @@ class GhSyncScopeTests(unittest.TestCase):
             "build/phase3/out/kbase_ng.ko",
             "build/phase3/out/kbase_ng.o",
             "build/phase3/quarantine/x.ko",
+            "build/phase3/emulation/evidence/README.md",
+            "build/phase3/emulation/evidence/tmp/opencode/diag/target/Image",
             "locks/adb.lock",
             "worklog/agents/a.md",
             "foo/bar.o",

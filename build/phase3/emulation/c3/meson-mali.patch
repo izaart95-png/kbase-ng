@@ -1,0 +1,7 @@
+--- hw/misc/meson.build	2024-03-04 17:48:15.000000000 +0000
++++ /opt/qemu-8.2.2/hw/misc/meson.build	2026-12-29 11:49:44.783968632 +0000
+@@ -154,3 +154,4 @@
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++system_ss.add(files('mali_mt6878.c'))

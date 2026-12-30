@@ -5,18 +5,20 @@ on vivo iQOO I2404i (MediaTek MT6878, Mali-G615 MC2 r1p3, GPU ID `0xB8A3`), targ
 kbase r44p1 ABI parity. Vendor substrate modules, GPU userspace DDK, and boot chain stay
 untouched; only kbase is replaced.
 
-## Current stage: Phase 3 M3.1 — host-only implementation and static gates
+## Current stage: Phase 3 complete (M3.4 exit review) — Phase 4 host-first next
 
 The phone is a single locked-bootloader device with irreplaceable data and the Mali GPU has
-no system IOMMU. All current work is therefore **host-only**: pure Python simulation, static
-gates, build verification, and GitHub Actions CI. No GPU MMIO, DMA, firmware load, or device
-mutation runs on the phone until the DMA safety gate (D18/D19) is satisfied and the operator
-approves each device action.
+no system IOMMU. The primary phone receives **no DMA-active code**. M3.1 (non-DMA kbase core
++ query ioctls) is implemented in `build/phase3/kbase_ng.c`, built and verified on the host
+(`build/phase3/build_ng.sh`), statically checked in CI, and passed the strictly non-DMA
+attempt-9 on-device drill (clean DMSW-reboot restore of the stock `mali0` node).
 
-M3.1 (non-DMA kbase core + query ioctls) is implemented in `build/phase3/kbase_ng.c`,
-built and verified on the host (`build/phase3/build_ng.sh`), and statically checked in CI.
-It has not been run on the device yet; the device drill remains gated on explicit operator
-permission (D11) and is independent of the pending DMA gate (D19).
+M3.2 (firmware load, MMU init, MCU/CSF boot) and M3.3 (empty CSG queue submit) were accepted
+in the D19 **Option C** QEMU emulator bench (`build/phase3/emulation/`): C4 350/350, C5
+648/648, C6 P1–P6 parity audit PASS. D19 is satisfied for **emulator execution only**;
+real-hardware DMA on the primary remains excluded and needs a fresh explicit operator GO
+(D11) plus a second test unit. Next: Phase 4 (full UAPI/context/memory/job semantics),
+host-first.
 
 Read `soul.md` for the binding order: device persistence > permission/gate > host-first
 proof > evidence > mission. Detailed design records, reverse-engineering notes, device logs,
@@ -49,7 +51,9 @@ This repository is published as a curated public subset:
 - `build/phase2/` — accepted driver-handover stub source (`kbase_ng_stub.c`) + pinned build
   recipe and metadata (no prebuilt `.ko`).
 - `build/phase3/` — M3.1 non-DMA core/query driver source (`kbase_ng.c`), metadata and
-  pinned build recipe (no prebuilt `.ko`; device-untested host build only).
+  pinned build recipe, plus the Option C QEMU emulator sources (`emulation/c2`–`c6`:
+  `mali-mt6878` device model, test modules, parity tooling; no prebuilt `.ko`, no evidence
+  archives — those stay local).
 - `tools/gh_sync.py`, `tools/ci_checks.py` — REST sync helper and CI static gates.
 - `ci/` — pinned GPL kernel headers archive for the CI cross-build.
 - `.github/workflows/ci.yml` — GitHub Actions: framework tests + aarch64 kernel module builds

@@ -1,0 +1,17 @@
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+echo "C4-BOOT: uname=$(uname -a)"
+echo "C4-BOOT: cmdline=$(cat /proc/cmdline)"
+echo "C4-BOOT: dt_compat=$(cat /proc/device-tree/compatible 2>/dev/null | /bin/busybox tr '\0' ' ')"
+echo "C4-BOOT: mali_node=$(ls /proc/device-tree/mali@13000000 2>/dev/null | /bin/busybox tr '\n' ' ')"
+echo "C4-BOOT: try insmod c4_test"
+insmod /c4_test.ko 2>&1 && echo "C4-BOOT: c4_test insmod OK" || echo "C4-BOOT: c4_test insmod FAILED"
+echo "C4-BOOT: modules=$(cat /proc/modules)"
+dmesg | /bin/busybox grep -a "C4-TEST:" | tail -400
+echo "C4-BOOT: try rmmod c4_test"
+rmmod c4_test 2>&1 && echo "C4-BOOT: rmmod OK" || echo "C4-BOOT: rmmod FAILED"
+dmesg | /bin/busybox grep -aE "C4-TEST: (RESULT|REMOVE)|c4_test" | tail -20
+echo "C4-BOOT: done"
+poweroff -f

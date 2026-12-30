@@ -13,3 +13,4 @@ __pycache__/
 build/**/out/
 build/**/quarantine/
 .gh-sync*
+build/phase3/emulation/evidence/

@@ -1,0 +1,17 @@
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+echo "C3-BOOT: uname=$(uname -a)"
+echo "C3-BOOT: cmdline=$(cat /proc/cmdline)"
+echo "C3-BOOT: dt_compat=$(cat /proc/device-tree/compatible 2>/dev/null | /bin/busybox tr '\0' ' ')"
+echo "C3-BOOT: mali_node=$(ls /proc/device-tree/mali@13000000 2>/dev/null | /bin/busybox tr '\n' ' ')"
+echo "C3-BOOT: try insmod c3_test"
+insmod /c3_test.ko 2>&1 && echo "C3-BOOT: c3_test insmod OK" || echo "C3-BOOT: c3_test insmod FAILED"
+echo "C3-BOOT: modules=$(cat /proc/modules)"
+dmesg | /bin/busybox grep -a "C3-TEST:" | tail -220
+echo "C3-BOOT: try rmmod c3_test"
+rmmod c3_test 2>&1 && echo "C3-BOOT: rmmod OK" || echo "C3-BOOT: rmmod FAILED"
+dmesg | /bin/busybox grep -aE "C3-TEST: (RESULT|REMOVE)|c3_test" | tail -20
+echo "C3-BOOT: done"
+poweroff -f

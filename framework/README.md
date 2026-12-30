@@ -24,8 +24,10 @@ proves every deterministic piece before silicon:
 | `kbase_ng_sim/safety.py` | Static gates: forbidden DMA/MMU/MCU/doorbell/IRQ primitives in M3.1 C source, import allow-list, repo hygiene/secret scan |
 
 `platform.py` and `csf.py` are behavioral models: they cannot validate Mali-G615
-silicon, MCU-internal firmware, bus fabric behavior, or timing. Real DMA remains
-gated by D18/D19 (currently OPEN, D19 pending operator approval).
+silicon, MCU-internal firmware, bus fabric behavior, or timing. D19 is satisfied for
+**emulator execution only** (Option C QEMU bench, C6 parity audit PASS); real-hardware
+DMA on the primary phone remains excluded and needs a fresh explicit operator GO plus a
+second test unit.
 
 ## Run
 
