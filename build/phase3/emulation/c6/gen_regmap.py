@@ -3,7 +3,7 @@
 gen_regmap.py - build the Kbase-NG C6 parity register map from the target
 DDK r44p1 headers (read-only source tree).
 
-Inputs (default /tmp/opencode/phase2/agent-source/src):
+Inputs (default build/phase3/emulation/evidence/tmp/opencode/phase2/agent-source/src):
   gpu_mali_kbase_gpu_regmap.h                          (GPU/JOB/MMU/AS blocks)
   gpu_backend_mali_kbase_gpu_regmap_csf.h              (CSF GPU control regs)
   include_uapi_gpu_arm_midgard_gpu_backend_mali_kbase_gpu_regmap_csf.h
@@ -100,8 +100,13 @@ def parse_flat_defines(path):
 
 
 def main():
+    repo = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        '..', '..', '..', '..'))
+    evidence = os.environ.get(
+        'KBASE_EVIDENCE',
+        os.path.join(repo, 'build/phase3/emulation/evidence/tmp/opencode'))
     ap = argparse.ArgumentParser()
-    ap.add_argument('--headers', default='/tmp/opencode/phase2/agent-source/src')
+    ap.add_argument('--headers', default=os.path.join(evidence, 'phase2/agent-source/src'))
     ap.add_argument('-o', '--output', default=None)
     args = ap.parse_args()
     osrc = args.headers

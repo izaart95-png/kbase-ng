@@ -1,5 +1,5 @@
---- hw/misc/meson.build	2024-03-04 17:48:15.000000000 +0000
-+++ /opt/qemu-8.2.2/hw/misc/meson.build	2026-12-29 11:49:44.783968632 +0000
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
 @@ -154,3 +154,4 @@
  
  # HPPA devices

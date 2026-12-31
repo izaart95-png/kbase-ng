@@ -13,7 +13,7 @@ phone access/mutation.
 | `mali_mt6878.h` | `93f11209b9052ff315608f2dbea79f83e041ac48ab4d7b71b44b48b17b45fc4f` | `TYPE_MALI_MT6878` + `OBJECT_DECLARE_SIMPLE_TYPE` (unchanged from C4) |
 | `mali_mt6878.c` | `27c7bafede3dea86a004041c7727d24b3f7d7dced72ed127c4b059d78eb0c98f` | C5 device model: C3 MMU/DMA/containment + C4 MCU/GLB/doorbell/paired power + C5 CSG/CS scheduler (113,102 B) |
 | `virt-mali.patch` | `f47191f69eec587a2d494b66debb0e1c487a082241de6f972f022c0019c6f4a3` | `hw/arm/virt.c`: device creation, MMIO, GIC IRQs, DT node, trace env wiring (unchanged from C4) |
-| `meson-mali.patch` | `7512701dd05a0ba4277a376d6d737f2dba1f710a5ccd9e591651fa190db54304` | `hw/misc/meson.build: system_ss.add(files('mali_mt6878.c'))` (unchanged) |
+| `meson-mali.patch` | `d3c1f1446d59eb06fd114804afd0b1be3db3bd7058754ed135cb43c9803ba656` | `hw/misc/meson.build: system_ss.add(files('mali_mt6878.c'))` (unchanged) |
 | `c5_test.c` | `583bfcf4c6eeec0904fb8ea8c1efa0cbfe1e9e4516ddc21e7f4b53af8924a9b7` | Guest C5 test driver (165,094 B, 648 checks) |
 | `c5_test.mod.c` | `db3f902fd30c9977ad8ac2f61d6c8dfd95c508875b867c37bcb0a485913a70e8` | Kernel module metadata and `__versions` CRCs for all imports |
 | `c5_test.lds` | `7235a352184fed50732b22f06fddee3de050ae3cfe1eff9e35588fccb153df3f` | Module linker script |
@@ -32,11 +32,11 @@ Firmware input: `artifacts/mali_csffw.bin` 290,816 B
   vermagic matches `kbase_ng.ko` (`6.1.145-android14-11-g9b69cc399ae1-ab14819715 SMP
   preempt mod_unload modversions aarch64`); 23 undefined imports are exactly the
   23 `__versions` entries.
-- Initramfs `/opt/kbase-ng/initramfs-c5.cpio.gz` 1,137,119 B
+- Initramfs `build/phase3/emulation/evidence/bench/initramfs-c5.cpio.gz` 1,137,119 B
   `be8b21d5e5ee3fba2b87ec27710811350a5e5aaad73decc93a90c57cd7ad9627`.
-- QEMU binary `/opt/qemu-8.2.2/build/qemu-system-aarch64` 103,660,680 B
+- QEMU binary `build/phase3/emulation/evidence/bench/qemu-system-aarch64` 103,660,680 B
   `37e0057fdfdda2722508d9d5ae2de555e773954950f31616806d1d5a7b0e243e`,
-  built with deployed `/opt/qemu-8.2.2/hw/misc/mali_mt6878.c` 113,102 B
+  built with `build/phase3/emulation/c5/mali_mt6878.c` 113,102 B
   `27c7bafe...` (`[3/3] Linking target qemu-system-aarch64`).
 
 ## C5 model additions (emulator-only control block at offset `0x440000`)
@@ -194,10 +194,10 @@ C5 control offsets append-only after C4 (`0xAC`..`0xF8`), version unchanged
   gpuprops 723 B raw `1332a7b6...` normalized `93c718a0...` = phone oracle,
   rmmod OK/shim OK; boot log 31,873 B `cf438ebf...`; MMIO trace 27 reads /
   0 writes `1b7f1b32...`.
-- Evidence under `/tmp/opencode/optionc/c5/` (`c5-evidence.tar.gz`,
+- Evidence under `build/phase3/emulation/evidence/tmp/opencode/optionc/c5/` (`c5-evidence.tar.gz`,
   `c5-regression.tar.gz`, manifests `c5-src.sha256`, `c5-artifacts.sha256`,
   `c5-remote.sha256`).
 
-D19 remains OPEN until C6 parity audit; M3.2/M3.3 remain emulator-only; the
-primary phone receives no DMA-active code and no device mutation was performed
-for C5.
+C6 parity audit PASSED 2026-12-30 (emulator execution only; primary phone
+excluded); M3.2/M3.3 remain emulator-only; the primary phone receives no
+DMA-active code and no device mutation was performed for C5.

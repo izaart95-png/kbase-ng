@@ -1,5 +1,5 @@
---- hw/arm/virt.c	2024-03-04 17:48:15.000000000 +0000
-+++ /opt/qemu-8.2.2/hw/arm/virt.c	2026-12-29 12:08:46.803880984 +0000
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
 @@ -80,6 +80,7 @@
  #include "hw/virtio/virtio-md-pci.h"
  #include "hw/virtio/virtio-iommu.h"

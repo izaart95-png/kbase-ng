@@ -20,8 +20,9 @@ STUB_SOURCE = REPO_ROOT / "build" / "phase2" / "kbase_ng_stub.c"
 ACCEPTED_KO = REPO_ROOT / "build" / "phase2" / "out" / "kbase_ng_stub.ko"
 NG_SOURCE = REPO_ROOT / "build" / "phase3" / "kbase_ng.c"
 NG_KO_CANDIDATES = (
-    Path("/tmp/opencode/phase3/module/kbase_ng.ko"),
     REPO_ROOT / "build" / "phase3" / "out" / "kbase_ng.ko",
+    REPO_ROOT / "build" / "phase3" / "emulation" / "evidence" / "tmp" / "opencode"
+    / "optionc" / "rootfs" / "kbase_ng.ko",
 )
 NG_KO = next((p for p in NG_KO_CANDIDATES if p.exists()), None)
 

@@ -14,3 +14,7 @@ build/**/out/
 build/**/quarantine/
 .gh-sync*
 build/phase3/emulation/evidence/
+build/kheaders/
+build/phase1/toolchain/
+build/phase1/out/
+build/phase3/emulation/out/

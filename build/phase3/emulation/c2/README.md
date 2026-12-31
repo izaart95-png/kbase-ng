@@ -10,8 +10,8 @@ Target: QEMU 8.2.2 (`qemu-8.2.2.tar.xz` 129,398,020 B sha256
 |---|---|---|
 | `mali_mt6878.h` | `683ce6e1b3340dd37d73b4cf641be6b8f52f9cf2ef20b6a5a0ea15b6e3efdd01` | `TYPE_MALI_MT6878` + `OBJECT_DECLARE_SIMPLE_TYPE` |
 | `mali_mt6878.c` | `18b473602e841a167f382c73920b533e4756a08820106272f60aac39e5b8ec4f` | SysBus device: register map, power state, 5 IRQ outputs, JSONL MMIO trace |
-| `virt-mali.patch` | `6c723afbcf166d46c59c1a78b9dfbafdbb67130e2b1e0d31f4af83b4fd3afe82` | `hw/arm/virt.c`: include, `create_mali_mt6878()`, call after `create_gic()` |
-| `meson-mali.patch` | `7512701dd05a0ba4277a376d6d737f2dba1f710a5ccd9e591651fa190db54304` | `hw/misc/meson.build`: `system_ss.add(files('mali_mt6878.c'))` |
+| `virt-mali.patch` | `e7416aaa36ddf0568dcc8fbc29320c0dc88c2cae9ec2e7f166eb2273db8489fc` | `hw/arm/virt.c`: include, `create_mali_mt6878()`, call after `create_gic()` |
+| `meson-mali.patch` | `d3c1f1446d59eb06fd114804afd0b1be3db3bd7058754ed135cb43c9803ba656` | `hw/misc/meson.build`: `system_ss.add(files('mali_mt6878.c'))` |
 | `run-c2.sh` | `6077eaa0d7034a139434f4373fe8d9a0a8652bc5a08d5bd7b17772d94c673acc` | VM runner: boots target `Image` + C1 query initramfs, env `MALI_TRACE_FILE` |
 
 ## Apply and build (from QEMU 8.2.2 tree root)
@@ -28,7 +28,7 @@ patch -p1 < virt-mali.patch     # creates device at 0x13000000, 5 SPI lines, DT 
 ninja -C build -j4 qemu-system-aarch64
 ```
 
-Built binary on VM: `/opt/qemu-8.2.2/build/qemu-system-aarch64` 103,671,424 B sha256
+Built binary on VM: `build/phase3/emulation/evidence/bench/qemu-system-aarch64` 103,671,424 B sha256
 `9a1aeed14c58011811e45948a7fa8cfe36b0b84b84de357ea548606859512cff`.
 
 ## Device wiring (why these values)

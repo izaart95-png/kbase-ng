@@ -46,8 +46,12 @@ EXCLUDE_PREFIXES = (
     "build/phase3/out/",
     "build/phase3/quarantine/",
     "build/phase1/out/",
-    # Local durable evidence archive (280 MB: kernel Image, QEMU binaries, rootfs,
-    # phone oracle captures). Stays in the workspace; never pushed public.
+    "build/phase1/toolchain/",
+    "build/kheaders/",
+    "build/phase3/emulation/out/",
+    # Local durable evidence archive + bench binaries (kernel Image, QEMU binary,
+    # initramfs, rootfs, phone oracle captures). Stays in the workspace; never
+    # pushed public.
     "build/phase3/emulation/evidence/",
 )
 EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".ko", ".o", ".mod.o", ".swp", ".swo")

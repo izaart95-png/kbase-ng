@@ -23,7 +23,7 @@ hardware execution on the primary phone remains excluded.
 | `build/phase3/emulation/c6/c6_audit.py` | Runs P1–P6 assertions over the frozen evidence and prints `audit.txt`. |
 
 Generator inputs (parsed, hashes audited in P2 and pinned in P4
-`/tmp/opencode/phase3/refsrc/MANIFEST.sha256`):
+`build/phase3/emulation/evidence/tmp/opencode/phase3/refsrc/MANIFEST.sha256`):
 
 - `gpu_mali_kbase_gpu_regmap.h` `e369f3bb503a987f332234a1b24dbbc8b5d96ad21c71e1b1315f8c64879dc00d` (34,125 B)
 - `gpu_backend_mali_kbase_gpu_regmap_csf.h` `f6b2f4f38f7f1cf032e779aaa2eebf18c6fe5664e4bb2810a3e4dc1b44b6448c` (18,440 B)
@@ -34,9 +34,9 @@ Generator inputs (parsed, hashes audited in P2 and pinned in P4
 
 | Check | Evidence | Result |
 |---|---|---|
-| Exact target `Image` | `/tmp/opencode/diag/target/Image`, 35,564,032 B, `878c9a09fa87dd9c88cd175cc8217a092bcdbd6ea94db494f6ba3146ea0b44eb` | PASS |
+| Exact target `Image` | `build/phase3/emulation/evidence/tmp/opencode/diag/target/Image`, 35,564,032 B, `878c9a09fa87dd9c88cd175cc8217a092bcdbd6ea94db494f6ba3146ea0b44eb` | PASS |
 | Boot kernel string | `c5-boot.log`, `c5-run2-boot.log`, `c5-c2-boot.log`: `Linux version 6.1.145-android14-11-g9b69cc399ae1-ab14819715 (...)` | PASS |
-| Module ELF = phone ELF | `/tmp/opencode/optionc/rootfs/kbase_ng.ko` `e404b855df152eab55b85f59af5d914a4e20d307f206db31f68edffe4cf673a5` | PASS |
+| Module ELF = phone ELF | `build/phase3/emulation/evidence/tmp/opencode/optionc/rootfs/kbase_ng.ko` `e404b855df152eab55b85f59af5d914a4e20d307f206db31f68edffe4cf673a5` | PASS |
 | Module vermagic | `vermagic=6.1.145-android14-11-g9b69cc399ae1-ab14819715 SMP preempt mod_unload modversions aarch64` (`.modinfo`) | PASS |
 | `kbase_ng.ko` loads in guest | `c5-c2-boot.log`: `OPTIONC-BOOT: kbase_ng insmod OK`; probe line `probe dev=13000000.mali mem=13000000+480000 irqs JOB=18 MMU=19 GPU=20 EVENT=21 PWR=22`, `ngbrd: final stage=31 name=probe_done detail=0x0 result=0` | PASS |
 | Guest test module | `c5_test.ko` `283a0a55091a12538e451484c5212a533b5e0ffc3a2c987c3cab54f84840541f`; both runs: `C5-TEST: RESULT PASS tests=648 failures=0`, 1,296 PASS occurrences / 648 unique names, 0 FAIL, insmod/rmmod OK | PASS |
@@ -105,7 +105,7 @@ Hardware oracle fixtures (attempt-9 on-device captures):
 
 ## P4 — Behavioural parity anchors (DDK r44p1 source lines)
 
-All four source files match `/tmp/opencode/phase3/refsrc/MANIFEST.sha256`
+All four source files match `build/phase3/emulation/evidence/tmp/opencode/phase3/refsrc/MANIFEST.sha256`
 (`mali_kbase_csf.c` `2cd5c340…`, `mali_kbase_csf_firmware.c` `b68782a7…`,
 `mali_kbase_csf_scheduler.c` `80d13294…`, `mali_kbase_mmu_mode_aarch64.c` `dd06cec1…`).
 **26/26 cited line anchors resolve** (token present at line):
@@ -188,7 +188,7 @@ C5 trace audit `ALL TRACE ASSERTIONS PASS`.
 
 ## D19 gate record (emulator execution)
 
-- C0–C5 DONE (frozen evidence under `/tmp/opencode/optionc/c2..c5/`).
+- C0–C5 DONE (frozen evidence under `build/phase3/emulation/evidence/tmp/opencode/optionc/c2..c5/`).
 - **C6 DONE, PASS** (this report): P1–P6 all pass; repeat run determinism passes;
   generated DDK register map covers 100 % of touched addresses; static values match
   the hardware oracle byte-for-byte; containment is proven with 0 stray writes and
@@ -199,7 +199,7 @@ C5 trace audit `ALL TRACE ASSERTIONS PASS`.
   run requires a fresh explicit operator GO (D11) and, per operator, a second test
   unit — not the primary iQOO.
 
-## Evidence inventory (`/tmp/opencode/optionc/c6/`)
+## Evidence inventory (`build/phase3/emulation/evidence/tmp/opencode/optionc/c6/`)
 
 - `audit.txt` 8,238 B `b99e4a454347a9ef12ccdbbf5f2903191e5f4b0cad2975a2708a5510a74e22cc`
   (`C6 AUDIT: ALL P1-P6 ASSERTIONS PASS`)
@@ -214,19 +214,21 @@ C5 trace audit `ALL TRACE ASSERTIONS PASS`.
 - Manifests `c6-src.sha256`, `c6-artifacts.sha256`; bundles `c6-evidence.tar.gz`,
   `c6-repeat.tar.gz`.
 
-Sources in `build/phase3/emulation/c6/`: `gen_regmap.py` `b64c7fbd…` 9,051 B,
-`c6_coverage.py` `24e6e9df…` 7,101 B, `c6_repeat.py` `c53846c8…` 5,471 B,
-`c6_audit.py` `bbda6536…` 24,039 B; frozen C5 model `27c7bafe…`, test `583bfcf4…`.
+Sources in `build/phase3/emulation/c6/`: `gen_regmap.py` `a9be30b3fc5ebf4f4fa852dfff884206e9b6c640e87dba81a8c095eab728a8ac` 9,374 B,
+`c6_coverage.py` `0e1fc629258b355ec8a13d3f097005550eeec2e825a9bef9071ad9bab6e6315a` 7,460 B, `c6_repeat.py` `fe62cfd2e68be689254336736caddce0281c64c811020c7359dc8463235e94e2` 5,748 B,
+`c6_audit.py` `80b158826937758e24ce805c2018c093543878b4e76d97533a11df1e6dd7102d` 24,317 B; frozen C5 model `27c7bafe…`, test `583bfcf4…`.
 
 ## Reproduction
 
 ```
-python3 build/phase3/emulation/c6/gen_regmap.py -o /tmp/opencode/optionc/c6/c6-regmap.json
-python3 build/phase3/emulation/c6/c6_coverage.py --regmap /tmp/opencode/optionc/c6/c6-regmap.json
+python3 build/phase3/emulation/c6/gen_regmap.py -o build/phase3/emulation/out/c6-regmap.json
+python3 build/phase3/emulation/c6/c6_coverage.py --regmap build/phase3/emulation/out/c6-regmap.json
 python3 build/phase3/emulation/c6/c6_repeat.py
 python3 build/phase3/emulation/c6/c6_audit.py
 ```
 
-All four exit 0 on the frozen evidence. Audit inputs were read from the frozen
-artifacts only; the only live interaction in C6 was the second C5 guest run on the
-operator VM (same pinned QEMU binary, `c5_test.ko`, initramfs and target `Image`).
+Evidence is read in place from `build/phase3/emulation/evidence/tmp/opencode`
+(override with `KBASE_EVIDENCE`). All four exit 0 on the frozen evidence. Audit
+inputs were read from the frozen artifacts only; the only live interaction in C6
+was the second C5 guest run on the operator VM (same pinned QEMU binary,
+`c5_test.ko`, initramfs and target `Image`).

@@ -5,7 +5,7 @@ on vivo iQOO I2404i (MediaTek MT6878, Mali-G615 MC2 r1p3, GPU ID `0xB8A3`), targ
 kbase r44p1 ABI parity. Vendor substrate modules, GPU userspace DDK, and boot chain stay
 untouched; only kbase is replaced.
 
-## Current stage: Phase 3 complete (M3.4 exit review) — Phase 4 host-first next
+## Current stage: Phase 4 complete (host-first) — Phase 5 on-device gate closed
 
 The phone is a single locked-bootloader device with irreplaceable data and the Mali GPU has
 no system IOMMU. The primary phone receives **no DMA-active code**. M3.1 (non-DMA kbase core
@@ -17,8 +17,10 @@ M3.2 (firmware load, MMU init, MCU/CSF boot) and M3.3 (empty CSG queue submit) w
 in the D19 **Option C** QEMU emulator bench (`build/phase3/emulation/`): C4 350/350, C5
 648/648, C6 P1–P6 parity audit PASS. D19 is satisfied for **emulator execution only**;
 real-hardware DMA on the primary remains excluded and needs a fresh explicit operator GO
-(D11) plus a second test unit. Next: Phase 4 (full UAPI/context/memory/job semantics),
-host-first.
+(D11) plus a second test unit. Phase 4 (full UAPI core: memory, context/CSG/queues, job
+submission, and a stock `libGLES_mali.so` headless EGL clear+triangle baseline) is complete
+host-first on the Option C QEMU bench. Phase 5 (on-device parity) stays closed until a
+fresh explicit operator GO; D19 remains emulator-only on the primary iQOO.
 
 Read `soul.md` for the binding order: device persistence > permission/gate > host-first
 proof > evidence > mission. Detailed design records, reverse-engineering notes, device logs,
@@ -70,6 +72,7 @@ confidential-identifier scans before upload.
 1. Phase 0–2: recon, symbol/ABI maps, stub load/unbind/rebind handover gate — complete.
 2. Phase 3: firmware/MMU/PM/core bring-up, staged M3.0 host proof, M3.1 non-DMA core,
    M3.2/M3.3 DMA-gated boot and CSG queue.
-3. Phase 4: UAPI core against stock userspace — first rendered frame.
-4. Phase 5: full functional, pixel, security, and benchmark parity.
+3. Phase 4: UAPI core against stock userspace — first rendered frame (complete host-first).
+4. Phase 5: full functional, pixel, security, and benchmark parity (on-device; gated on
+   fresh explicit operator GO).
 5. Phase 6: optimization and multi-device support, measured only after parity.

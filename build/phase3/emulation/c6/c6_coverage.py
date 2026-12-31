@@ -123,13 +123,19 @@ def audit_trace(path, absmap):
 
 
 def main():
+    repo = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        '..', '..', '..', '..'))
+    evidence = os.environ.get(
+        'KBASE_EVIDENCE',
+        os.path.join(repo, 'build/phase3/emulation/evidence/tmp/opencode'))
     ap = argparse.ArgumentParser()
-    ap.add_argument('--regmap', default='/tmp/opencode/optionc/c6-regmap.json')
+    ap.add_argument('--regmap', default=os.path.join(evidence, 'optionc/c6-regmap.json'))
+    ap.add_argument('--evidence', default=evidence)
     args = ap.parse_args()
     regmap = json.load(open(args.regmap))
     absmap = build_abs_map(regmap)
 
-    root = '/tmp/opencode/optionc'
+    root = os.path.join(args.evidence, 'optionc')
     traces = [
         ('C2 M3.1', os.path.join(root, 'c2/mali-trace.jsonl')),
         ('C3 MMU/DMA', os.path.join(root, 'c3/c3-mali-trace.jsonl')),

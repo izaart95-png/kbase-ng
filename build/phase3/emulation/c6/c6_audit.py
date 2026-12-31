@@ -24,13 +24,16 @@ import re
 import subprocess
 import sys
 
-ROOT = '/home/toor/mali-kbase'
-OPT = '/tmp/opencode/optionc'
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..'))
+EVIDENCE = os.environ.get('KBASE_EVIDENCE', os.path.join(ROOT, 'build/phase3/emulation/evidence/tmp/opencode'))
+OPT = os.path.join(EVIDENCE, 'optionc')
 C6 = os.path.join(OPT, 'c6')
 C5 = os.path.join(OPT, 'c5')
-REFSRC = '/tmp/opencode/phase3/refsrc'
-ATT9 = '/tmp/opencode/phase3/drill/post/retry-9/device-phase3m31'
-IMG = '/tmp/opencode/diag/target/Image'
+REFSRC = os.path.join(EVIDENCE, 'phase3/refsrc')
+ATT9 = os.path.join(EVIDENCE, 'phase3/drill/post/retry-9/device-phase3m31')
+IMG = os.path.join(EVIDENCE, 'diag/target/Image')
+HDRS = os.path.join(EVIDENCE, 'phase2/agent-source/src')
+C5_AUDIT = os.path.join(EVIDENCE, 'c5_audit.py')
 KBASE_NG = os.path.join(OPT, 'rootfs/kbase_ng.ko')
 MODEL = os.path.join(ROOT, 'build/phase3/emulation/c5/mali_mt6878.c')
 
@@ -120,7 +123,7 @@ def p2():
     regmap_path = os.path.join(C6, 'c6-regmap.json')
     regmap = json.load(open(regmap_path))
     for h, meta in sorted(regmap['headers'].items()):
-        src = os.path.join('/tmp/opencode/phase2/agent-source/src', h)
+        src = os.path.join(HDRS, h)
         ok = os.path.exists(src) and sha256(src) == meta['sha256']
         check(ok, 'header ' + h, meta['sha256'][:16] + '…')
     out = subprocess.check_output(
@@ -138,7 +141,7 @@ def p2():
         check(ok, 'trace ' + name, line.split('[')[0].strip()[:110])
     check('abs map entries: 252' in out, 'absolute register map entries', '252')
     check('ALL TRACE ASSERTIONS PASS' in subprocess.check_output(
-        ['python3', '/tmp/opencode/c5_audit.py'], text=True),
+        ['python3', C5_AUDIT], text=True),
         'C5 trace audit (from frozen c5 evidence)')
 
 

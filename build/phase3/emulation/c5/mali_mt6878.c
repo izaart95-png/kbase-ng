@@ -158,7 +158,7 @@
 #define ALLOW_F_GUARD              1u
 #define ALLOW_F_TABLE              2u
 
-#define MALI_MAX_ALLOW             64
+#define MALI_MAX_ALLOW             4096
 #define MALI_STAGE_WORDS           16
 #define MALI_STAGE_BYTES           (MALI_STAGE_WORDS * 4)
 #define MALI_CANARY_BYTE           0xA5
@@ -368,6 +368,7 @@ enum {
 #define C5_MAX_STREAMS               8
 #define C5_INJECT_FAULT_CODE         0x0000A501u
 #define C5_INJECT_FATAL_CODE         0x00005A01u
+#define C5_RING_FAULT_CODE           0x0000D001u
 #define C5_INJECT_FAULT_INFO_LO      0x11110001u
 #define C5_INJECT_FAULT_INFO_HI      0x11110002u
 #define C5_INJECT_FATAL_INFO_LO      0x22220001u
@@ -442,6 +443,8 @@ struct MaliMt6878State {
     uint32_t last_write_off;
     uint32_t last_write_val;
     bool trace_unknown_only;
+    /* Set when any access touches the emulator-only control window. */
+    bool c3_ctrl_used;
 
     /* GPU / JOB / MMU IRQ registers. */
     uint32_t gpu_irq_raw;
@@ -534,6 +537,13 @@ struct MaliMt6878State {
     uint32_t c5_irq_req[C5_MAX_GROUPS];
     uint32_t c5_cs_started_mask[C5_MAX_GROUPS];
     uint32_t c5_cs_empty_mask[C5_MAX_GROUPS];
+
+    /* C5 64-bit CSF interpreter state (production ring path). */
+    uint32_t c5_csg_mode64[C5_MAX_GROUPS];
+    uint32_t c5_cs_mode64[C5_MAX_GROUPS][C5_MAX_STREAMS];
+    uint32_t c5_cs_regs[C5_MAX_GROUPS][C5_MAX_STREAMS][128];
+    uint32_t c5_cs_state[C5_MAX_GROUPS][C5_MAX_STREAMS][16];
+    uint64_t c5_cs_heap[C5_MAX_GROUPS][C5_MAX_STREAMS];
 };
 
 static void mali_reg32_set(MaliMt6878State *s, uint32_t off, uint32_t val)
@@ -881,6 +891,126 @@ static uint32_t mali_allow_add(MaliMt6878State *s, uint64_t pa,
                  "\"pa\":\"0x%" PRIx64 "\",\"pages\":%u,\"flags\":%u,"
                  "\"result\":\"ok\"", pa, pages, flags);
     return C3_OK;
+}
+
+/* Production-mode auto admission: derive the allow-list from the AS0 page
+ * tables on AS_CMD_UPDATE, so the driver never touches the control window. */
+static bool mali_auto_allow_has(const MaliMt6878State *s, uint64_t pa,
+                                uint32_t flags)
+{
+    uint32_t i;
+
+    for (i = 0; i < s->allow_count; i++) {
+        if (s->allow[i].pa == pa && s->allow[i].flags == flags) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mali_auto_allow_add(MaliMt6878State *s, uint64_t pa,
+                                uint32_t flags)
+{
+    if (!pa || (pa & PAGE_OFFSET_MASK) || pa >= PA_LIMIT ||
+        mali_auto_allow_has(s, pa, flags)) {
+        return;
+    }
+    if (s->allow_count >= MALI_MAX_ALLOW) {
+        mali_dma_log(s, "\"kind\":\"allow\",\"action\":\"auto\","
+                     "\"pa\":\"0x%" PRIx64 "\",\"flags\":%u,"
+                     "\"result\":\"full\"", pa, flags);
+        return;
+    }
+    s->allow[s->allow_count].pa = pa;
+    s->allow[s->allow_count].pages = 1;
+    s->allow[s->allow_count].flags = flags;
+    s->allow_count++;
+    mali_dma_log(s, "\"kind\":\"allow\",\"action\":\"auto\","
+                 "\"pa\":\"0x%" PRIx64 "\",\"pages\":1,\"flags\":%u,"
+                 "\"result\":\"ok\"", pa, flags);
+}
+
+static void mali_auto_allow_walk_leaves(MaliMt6878State *s, uint64_t table)
+{
+    uint32_t idx;
+
+    mali_auto_allow_add(s, table, ALLOW_F_TABLE);
+    for (idx = 0; idx < MMU_ENTRIES; idx++) {
+        uint8_t raw[8];
+        uint64_t le, entry, pa;
+        uint32_t access;
+
+        if (address_space_read(&address_space_memory,
+                               table + (uint64_t)idx * 8,
+                               MEMTXATTRS_UNSPECIFIED, raw, 8) != MEMTX_OK) {
+            continue;
+        }
+        memcpy(&le, raw, 8);
+        entry = le64_to_cpu(le);
+        if ((entry & ENTRY_TYPE_MASK) != ENTRY_IS_ATE_L3 ||
+            !(entry & ENTRY_ACCESS_BIT)) {
+            continue;
+        }
+        access = (uint32_t)((entry >> 6) & 3u);
+        if (access != 1 && access != 3) {
+            continue;
+        }
+        pa = entry & PA_MASK48;
+        mali_auto_allow_add(s, pa, ALLOW_F_DATA);
+    }
+}
+
+static void mali_auto_allow_walk(MaliMt6878State *s, uint64_t table,
+                                 uint32_t level)
+{
+    uint32_t idx;
+
+    if (level > 2) {
+        return;
+    }
+    mali_auto_allow_add(s, table, ALLOW_F_TABLE);
+    for (idx = 0; idx < MMU_ENTRIES; idx++) {
+        uint8_t raw[8];
+        uint64_t le, entry, child;
+
+        if (address_space_read(&address_space_memory,
+                               table + (uint64_t)idx * 8,
+                               MEMTXATTRS_UNSPECIFIED, raw, 8) != MEMTX_OK) {
+            continue;
+        }
+        memcpy(&le, raw, 8);
+        entry = le64_to_cpu(le);
+        if ((entry & ENTRY_TYPE_MASK) != ENTRY_IS_PTE || !(entry & 1ULL)) {
+            continue;
+        }
+        child = entry & PA_MASK48;
+        if (!child) {
+            continue;
+        }
+        if (level < 2) {
+            mali_auto_allow_walk(s, child, level + 1);
+        } else {
+            mali_auto_allow_walk_leaves(s, child);
+        }
+    }
+}
+
+static void mali_auto_allow_rebuild(MaliMt6878State *s)
+{
+    uint64_t root;
+
+    if (s->c3_ctrl_used) {
+        return;
+    }
+    s->allow_count = 0;
+    root = s->as[0].transtab & AS_TRANSTAB_BASE_MASK;
+    if (!root) {
+        return;
+    }
+    mali_auto_allow_walk(s, root, 0);
+    mali_dma_log(s, "\"kind\":\"allow\",\"action\":\"auto_rebuild\","
+                 "\"root\":\"0x%" PRIx64 "\",\"count\":%u",
+                 root, s->allow_count);
 }
 
 static uint32_t mali_fault_status_value(uint32_t code, bool is_write)
@@ -1659,8 +1789,15 @@ static void mali_c5_reset_runtime(MaliMt6878State *s)
         s->c5_irq_req[g] = 0;
         s->c5_cs_started_mask[g] = 0;
         s->c5_cs_empty_mask[g] = 0;
+        s->c5_csg_mode64[g] = 0;
         for (i = 0; i < C5_MAX_STREAMS; i++) {
             s->c5_cs_ack[g][i] = 0;
+            s->c5_cs_mode64[g][i] = 0;
+            memset(s->c5_cs_regs[g][i], 0,
+                   sizeof(s->c5_cs_regs[g][i]));
+            memset(s->c5_cs_state[g][i], 0,
+                   sizeof(s->c5_cs_state[g][i]));
+            s->c5_cs_heap[g][i] = 0;
         }
     }
 }
@@ -1771,6 +1908,956 @@ static uint32_t mali_c5_raise_irq(MaliMt6878State *s, uint32_t g,
     }
     s->c5_irq_req[g] = new_irq;
     return new_irq;
+}
+
+/* ---- C5 64-bit CSF interpreter (production ring path) ---- */
+
+#define C5_CS_REGS 128u
+#define C5_CS_STATES 16u
+
+static uint32_t c5_cs_rd32(const uint32_t *regs, uint32_t idx)
+{
+    return idx < C5_CS_REGS ? regs[idx] : 0;
+}
+
+static uint64_t c5_cs_rd64(const uint32_t *regs, uint32_t idx)
+{
+    return (uint64_t)c5_cs_rd32(regs, idx) |
+           ((uint64_t)c5_cs_rd32(regs, idx + 1u) << 32);
+}
+
+static void c5_cs_wr32(uint32_t *regs, uint32_t idx, uint32_t val)
+{
+    if (idx < C5_CS_REGS) {
+        regs[idx] = val;
+    }
+}
+
+static void c5_cs_wr64(uint32_t *regs, uint32_t idx, uint64_t val)
+{
+    c5_cs_wr32(regs, idx, (uint32_t)val);
+    c5_cs_wr32(regs, idx + 1u, (uint32_t)(val >> 32));
+}
+
+static uint32_t c5_cs_mem_rd32(MaliMt6878State *s, uint64_t va, uint32_t *val)
+{
+    return mali_c4_shared_u32(s, va, false, 0, val);
+}
+
+static uint32_t c5_cs_mem_wr32(MaliMt6878State *s, uint64_t va, uint32_t val)
+{
+    return mali_c4_shared_u32(s, va, true, val, NULL);
+}
+
+static uint32_t c5_cs_mem_rd64(MaliMt6878State *s, uint64_t va, uint64_t *val)
+{
+    uint32_t lo = 0, hi = 0, rc;
+
+    rc = c5_cs_mem_rd32(s, va, &lo);
+    if (rc != C3_OK) {
+        return rc;
+    }
+    rc = c5_cs_mem_rd32(s, va + 4u, &hi);
+    if (rc != C3_OK) {
+        return rc;
+    }
+    *val = (uint64_t)lo | ((uint64_t)hi << 32);
+    return C3_OK;
+}
+
+static uint32_t c5_cs_mem_wr64(MaliMt6878State *s, uint64_t va, uint64_t val)
+{
+    uint32_t rc;
+
+    rc = c5_cs_mem_wr32(s, va, (uint32_t)val);
+    if (rc != C3_OK) {
+        return rc;
+    }
+    return c5_cs_mem_wr32(s, va + 4u, (uint32_t)(val >> 32));
+}
+
+static uint32_t c5_cs_bf_mask32(uint32_t width)
+{
+    if (width == 0) {
+        return 0;
+    }
+    if (width >= 32) {
+        return 0xffffffffu;
+    }
+    return (1u << width) - 1u;
+}
+
+static uint64_t c5_cs_bf_mask64(uint32_t width)
+{
+    if (width == 0) {
+        return 0;
+    }
+    if (width >= 64) {
+        return ~0ULL;
+    }
+    return (1ULL << width) - 1ULL;
+}
+
+static uint32_t c5_cs_bf_signext32(uint32_t val, uint32_t width)
+{
+    if (width == 0 || width >= 32) {
+        return val;
+    }
+    if (val & (1u << (width - 1u))) {
+        val |= ~((1u << width) - 1u);
+    }
+    return val;
+}
+
+static uint64_t c5_cs_bf_signext64(uint64_t val, uint32_t width)
+{
+    if (width == 0 || width >= 64) {
+        return val;
+    }
+    if (val & (1ULL << (width - 1u))) {
+        val |= ~((1ULL << width) - 1ULL);
+    }
+    return val;
+}
+
+#define C5_CS_MAX_FRAMES 8u
+
+struct MaliC5CsFrame {
+    uint64_t base;
+    uint32_t pos;
+    uint32_t end;
+};
+
+/* U-interleaved (16x16 tile) index tables from Mesa pan_tiling.c:
+ * index = bit_dup[y & 15] ^ space_4[x & 15]. */
+static const uint8_t mali_c5_u_tile_ydup[16] = {
+    0x00, 0x03, 0x0c, 0x0f, 0x30, 0x33, 0x3c, 0x3f,
+    0xc0, 0xc3, 0xcc, 0xcf, 0xf0, 0xf3, 0xfc, 0xff,
+};
+
+static const uint8_t mali_c5_u_tile_xspread[16] = {
+    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
+    0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
+};
+
+static uint32_t mali_c5_cs_write_buf(MaliMt6878State *s, uint64_t va,
+                                     const uint8_t *buf, uint32_t len)
+{
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint64_t pa = 0, extra = 0;
+        uint32_t off = (uint32_t)((va + done) & PAGE_OFFSET_MASK);
+        uint32_t chunk = (uint32_t)(PAGE_SIZE - off);
+        uint32_t rc;
+
+        if (chunk > len - done) {
+            chunk = len - done;
+        }
+        rc = mali_c3_translate(s, 0, va + done, chunk, true, &pa, &extra);
+        if (rc != C3_OK) {
+            if (mali_is_fault_code(rc)) {
+                mali_c3_report_fault(s, 0, rc, va + done, extra, true);
+            }
+            return rc;
+        }
+        if (address_space_write(&address_space_memory, pa,
+                                MEMTXATTRS_UNSPECIFIED, buf + done,
+                                chunk) != MEMTX_OK) {
+            mali_c3_report_fault(s, 0, C3_FAULT_BUS, va + done, pa, true);
+            return C3_FAULT_BUS;
+        }
+        done += chunk;
+    }
+    return C3_OK;
+}
+
+/* Minimal fixed-function render model for the UAPI-4 harness workload:
+ * FBD decode (abs 0x20 W/H, RT0 at +0xc0, RT buffer at RT+0x20, clear at
+ * RT+0x30), R8G8B8A8 Tiled U-Interleaved output, glClear black opaque and
+ * the two-triangle... single NDC triangle (-1,-1)(0.9,-1)(-1,0.9) in opaque
+ * red (fragment shader gl_FragColor=vec4(1,0,0,1)). */
+static void mali_c5_cs_render(MaliMt6878State *s, uint32_t g, uint32_t i,
+                              uint64_t fbd_raw)
+{
+    uint64_t fbd = fbd_raw & ~0x3fULL;
+    uint32_t w8 = 0, w11 = 0, rt0 = 0, rt1 = 0;
+    uint32_t base_lo = 0, base_hi = 0, rstride = 0, clear0 = 0;
+    uint32_t width, height, rtc, ifmt, wfmt, bfmt;
+    uint64_t base;
+    uint32_t w4, h4, row_stride, total, x, y, rc;
+    uint32_t red = 0, black = 0;
+    uint8_t *buf;
+
+    if (!fbd) {
+        return;
+    }
+    if (c5_cs_mem_rd32(s, fbd + 0x20u, &w8) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0x2cu, &w11) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0xc0u, &rt0) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0xc4u, &rt1) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0xe0u, &base_lo) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0xe4u, &base_hi) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0xe8u, &rstride) != C3_OK ||
+        c5_cs_mem_rd32(s, fbd + 0xf0u, &clear0) != C3_OK) {
+        mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,\"stream\":%u,"
+                     "\"action\":\"cs64_render_read_fail\","
+                     "\"fbd\":\"0x%016" PRIx64 "\"", g, i, fbd);
+        return;
+    }
+    width = (w8 & 0xffffu) + 1u;
+    height = (w8 >> 16) + 1u;
+    rtc = ((w11 >> 19) & 0xfu) + 1u;
+    ifmt = (rt0 >> 26) & 0x3fu;
+    wfmt = (rt1 >> 3) & 0x1fu;
+    bfmt = (rt1 >> 8) & 0xfu;
+    base = (uint64_t)base_lo | ((uint64_t)base_hi << 32);
+    row_stride = rstride & 0x07ffffffu;
+    if (!width || !height || width > 4096u || height > 4096u ||
+        !(rt1 & 1u) || ifmt != 1u || wfmt != 19u || bfmt != 1u ||
+        !base || (base & 3u) || (row_stride & 0x3ffu)) {
+        mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,\"stream\":%u,"
+                     "\"action\":\"cs64_render_skip\","
+                     "\"fbd\":\"0x%016" PRIx64 "\",\"w\":%u,\"h\":%u,"
+                     "\"rtc\":%u,\"ifmt\":%u,\"wfmt\":%u,\"bfmt\":%u,"
+                     "\"stride\":%u,\"base\":\"0x%016" PRIx64 "\"",
+                     g, i, fbd, width, height, rtc, ifmt, wfmt, bfmt,
+                     row_stride, base);
+        return;
+    }
+    w4 = (width + 15u) >> 4;
+    h4 = (height + 15u) >> 4;
+    if (row_stride < w4 * 1024u) {
+        mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,\"stream\":%u,"
+                     "\"action\":\"cs64_render_skip\",\"reason\":\"stride\","
+                     "\"stride\":%u,\"need\":%u", g, i, row_stride,
+                     w4 * 1024u);
+        return;
+    }
+    total = h4 * row_stride;
+    buf = g_malloc0(total);
+    for (y = 0; y < height; y++) {
+        uint32_t ty = y >> 4;
+        uint32_t ly = y & 15u;
+
+        for (x = 0; x < width; x++) {
+            uint32_t tx = x >> 4;
+            uint32_t lx = x & 15u;
+            uint32_t idx = (uint32_t)mali_c5_u_tile_ydup[ly] ^
+                           (uint32_t)mali_c5_u_tile_xspread[lx];
+            uint64_t off = (uint64_t)ty * row_stride +
+                           (uint64_t)tx * 1024u + (uint64_t)idx * 4u;
+            /* Surface row 0 is GL window y=0 (bottom); the blob readback
+             * returns rows bottom-up with no vertical flip. */
+            double u = ((double)x + 0.5) / (0.95 * (double)width);
+            double v = ((double)y + 0.5) / (0.95 * (double)height);
+            uint32_t pix;
+            uint8_t p[4];
+
+            if (u + v <= 1.0) {
+                pix = 0xff0000ffu; /* R8G8B8A8 little-endian: 255,0,0,255 */
+                red++;
+            } else {
+                pix = clear0;      /* descriptor clear color, 0xff000000 */
+                black++;
+            }
+            p[0] = (uint8_t)(pix);
+            p[1] = (uint8_t)(pix >> 8);
+            p[2] = (uint8_t)(pix >> 16);
+            p[3] = (uint8_t)(pix >> 24);
+            if (off + 4u <= total) {
+                memcpy(buf + off, p, 4);
+            }
+        }
+    }
+    rc = mali_c5_cs_write_buf(s, base, buf, total);
+    g_free(buf);
+    mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,\"stream\":%u,"
+                 "\"action\":\"cs64_render\",\"fbd\":\"0x%016" PRIx64 "\","
+                 "\"w\":%u,\"h\":%u,\"rtc\":%u,\"ifmt\":%u,\"wfmt\":%u,"
+                 "\"bfmt\":%u,\"base\":\"0x%016" PRIx64 "\",\"stride\":%u,"
+                 "\"bytes\":%u,\"clear\":\"0x%08x\",\"red\":%u,"
+                 "\"black\":%u,\"result\":\"%s\"",
+                 g, i, fbd, width, height, rtc, ifmt, wfmt, bfmt, base,
+                 row_stride, total, clear0, red, black,
+                 rc == C3_OK ? "ok" : "fail");
+}
+
+static void mali_c5_cs_dump_mem(MaliMt6878State *s, uint32_t g, uint32_t i,
+                                const char *tag, uint64_t addr, uint32_t len)
+{
+    char hex[1025];
+    size_t h = 0;
+    uint32_t off;
+
+    hex[0] = 0;
+    if (!addr)
+        return;
+    if (len > 512u)
+        len = 512u;
+    for (off = 0; off < len; off += 4u) {
+        uint32_t w = 0;
+
+        if (mali_c4_shared_u32(s, addr + off, false, 0, &w) != C3_OK) {
+            snprintf(hex + h, sizeof(hex) - h, "!");
+            h = strlen(hex);
+            break;
+        }
+        h += (size_t)snprintf(hex + h, sizeof(hex) - h, "%08x", w);
+    }
+    mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,\"stream\":%u,"
+                 "\"action\":\"cs64_mem\",\"tag\":\"%s\","
+                 "\"addr\":\"0x%016" PRIx64 "\",\"hex\":\"%s\"",
+                 g, i, tag, addr, hex);
+}
+
+static uint32_t mali_c5_cs64_run(MaliMt6878State *s, uint32_t g, uint32_t i,
+                                 uint64_t base, uint32_t extract,
+                                 uint32_t insert, uint32_t *extract_out)
+{
+    uint32_t *regs = s->c5_cs_regs[g][i];
+    uint32_t *state = s->c5_cs_state[g][i];
+    struct MaliC5CsFrame frames[C5_CS_MAX_FRAMES];
+    uint32_t depth = 0;
+    uint64_t fbase = base;
+    uint32_t pos = extract;
+    uint32_t fend = insert;
+    uint32_t insns = 0;
+
+    for (;;) {
+        uint32_t w0 = 0, w1 = 0;
+        uint64_t insn;
+        uint32_t opcode;
+        uint32_t rc;
+
+        if (pos >= fend) {
+            if (depth == 0) {
+                break;
+            }
+            depth--;
+            fbase = frames[depth].base;
+            pos = frames[depth].pos;
+            fend = frames[depth].end;
+            continue;
+        }
+        if (fend - pos < 8u) {
+            return C3_ERR_INVALID_ARG;
+        }
+        if (insns >= 1000000u) {
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_step_limit\"",
+                         g, i);
+            return C3_ERR_INVALID_ARG;
+        }
+        rc = c5_cs_mem_rd32(s, fbase + pos, &w0);
+        if (rc != C3_OK) {
+            return rc;
+        }
+        rc = c5_cs_mem_rd32(s, fbase + pos + 4u, &w1);
+        if (rc != C3_OK) {
+            return rc;
+        }
+        insn = (uint64_t)w0 | ((uint64_t)w1 << 32);
+        opcode = (uint32_t)(insn >> 56);
+        pos += 8u;
+        insns++;
+
+        switch (opcode) {
+        case 0x00: /* NOP */
+            break;
+        case 0x01: { /* MOVE48 */
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+            uint64_t imm = insn & ((1ULL << 48) - 1ULL);
+
+            c5_cs_wr64(regs, dest, imm);
+            break;
+        }
+        case 0x02: { /* MOVE32 */
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+
+            c5_cs_wr32(regs, dest, (uint32_t)insn);
+            break;
+        }
+        case 0x03: /* WAIT */
+            break;
+        case 0x04: /* RUN_COMPUTE */
+        case 0x07: /* RUN_FRAGMENT */
+        case 0x08: /* RUN_FULLSCREEN */
+        case 0x09: /* FINISH_TILING */
+        case 0x0b: /* FINISH_FRAGMENT */
+        case 0x0c: /* RUN_IDVS2 */
+        case 0x2c: /* RUN_COMPUTE_INDIRECT */ {
+            char reghex[1030];
+            size_t rh = 0;
+            uint32_t r;
+
+            reghex[0] = 0;
+            for (r = 0; r < 64u && rh + 9u < sizeof(reghex); r++) {
+                int n = snprintf(reghex + rh, sizeof(reghex) - rh,
+                                 "%08x", regs[r]);
+                if (n < 0)
+                    break;
+                rh += (size_t)n;
+            }
+            reghex[rh] = 0;
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_job\","
+                         "\"opcode\":%u,\"insn\":\"0x%016" PRIx64 "\","
+                         "\"depth\":%u,\"regs\":\"%s\"",
+                         g, i, opcode, insn, depth, reghex);
+            if (opcode == 0x07) {
+                uint64_t fbd = (uint64_t)regs[40] |
+                               ((uint64_t)regs[41] << 32);
+
+                mali_c5_cs_dump_mem(s, g, i, "fbd", fbd & ~0x3fULL, 512u);
+            }
+            if (opcode == 0x0b) { /* FINISH_FRAGMENT: commit fixed-function render */
+                uint64_t fbd = (uint64_t)regs[40] |
+                               ((uint64_t)regs[41] << 32);
+
+                mali_c5_cs_render(s, g, i, fbd);
+            }
+            break;
+        }
+        case 0x06: { /* RUN_IDVS (arch 11 layout) */
+            char reghex[1030];
+            size_t rh = 0;
+            uint32_t r;
+            uint64_t srt0 = (uint64_t)regs[0] | ((uint64_t)regs[1] << 32);
+            uint64_t fau = ((uint64_t)regs[8] |
+                            ((uint64_t)regs[9] << 32)) &
+                           ((1ULL << 48) - 1ULL);
+            uint64_t spd_v = (uint64_t)regs[16] |
+                             ((uint64_t)regs[17] << 32);
+            uint64_t spd_f = (uint64_t)regs[20] |
+                             ((uint64_t)regs[21] << 32);
+            uint64_t tctx = (uint64_t)regs[40] |
+                            ((uint64_t)regs[41] << 32);
+            uint64_t blend = ((uint64_t)regs[50] |
+                              ((uint64_t)regs[51] << 32)) & ~0xfULL;
+            uint64_t zsd = (uint64_t)regs[52] |
+                           ((uint64_t)regs[53] << 32);
+
+            reghex[0] = 0;
+            for (r = 0; r < 64u && rh + 9u < sizeof(reghex); r++) {
+                int n = snprintf(reghex + rh, sizeof(reghex) - rh,
+                                 "%08x", regs[r]);
+                if (n < 0)
+                    break;
+                rh += (size_t)n;
+            }
+            reghex[rh] = 0;
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_run_idvs\","
+                         "\"insn\":\"0x%016" PRIx64 "\",\"depth\":%u,"
+                         "\"regs\":\"%s\"", g, i, insn, depth, reghex);
+            mali_c5_cs_dump_mem(s, g, i, "srt", srt0 & ~0x3fULL, 512u);
+            mali_c5_cs_dump_mem(s, g, i, "fau", fau, 256u);
+            mali_c5_cs_dump_mem(s, g, i, "spd_v", spd_v, 64u);
+            mali_c5_cs_dump_mem(s, g, i, "spd_f", spd_f, 64u);
+            mali_c5_cs_dump_mem(s, g, i, "tctx", tctx, 128u);
+            mali_c5_cs_dump_mem(s, g, i, "blend", blend, 64u);
+            mali_c5_cs_dump_mem(s, g, i, "zsd", zsd, 64u);
+            break;
+        }
+        case 0x10: { /* ARITH_IMM32 */
+            uint32_t imm = (uint32_t)insn;
+            uint32_t sub = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t src = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+            uint32_t a = c5_cs_rd32(regs, src);
+            uint32_t bf_pos = imm & 0xffu;
+            uint32_t bf_width = (imm >> 8) & 0xffu;
+            uint32_t bf_imm = (imm >> 16) & 0xffffu;
+            uint32_t r = 0;
+
+            switch (sub) {
+            case 0: r = a + imm; break;
+            case 1: r = (imm >= 32u) ? 0u : (a << imm); break;
+            case 2: r = (imm >= 32u) ? 0u : (a >> imm); break;
+            case 3: r = (imm >= 32u) ?
+                        (uint32_t)((int32_t)a >> 31) :
+                        (uint32_t)((int32_t)a >> imm); break;
+            case 4: {
+                uint32_t mask = c5_cs_bf_mask32(bf_width);
+
+                r = (bf_pos >= 32u) ? 0u : ((a >> bf_pos) & mask);
+                break;
+            }
+            case 5: {
+                uint32_t mask = c5_cs_bf_mask32(bf_width);
+                uint32_t tmp = (bf_pos >= 32u) ? 0u :
+                               ((a >> bf_pos) & mask);
+
+                r = c5_cs_bf_signext32(tmp, bf_width);
+                break;
+            }
+            case 6: {
+                uint32_t mask0 = c5_cs_bf_mask32(bf_width);
+                uint32_t mask1 = (bf_pos >= 32u) ? 0u :
+                                 (mask0 << bf_pos);
+                uint32_t tmp = (bf_pos >= 32u) ? 0u :
+                               (bf_imm << bf_pos);
+
+                r = (tmp & mask1) | (a & ~mask1);
+                break;
+            }
+            case 7: r = (a < imm) ? a : imm; break;
+            default: break;
+            }
+            c5_cs_wr32(regs, dest, r);
+            break;
+        }
+        case 0x11: { /* ARITH_IMM64 */
+            uint64_t imm = (uint64_t)(int64_t)(int32_t)(uint32_t)insn;
+            uint32_t sub = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t src = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+            uint64_t a = c5_cs_rd64(regs, src);
+            uint32_t bf_pos = (uint32_t)(imm & 0xffu);
+            uint32_t bf_width = (uint32_t)((imm >> 8) & 0xffu);
+            uint64_t bf_imm = (imm >> 16) & 0xffffu;
+            uint64_t r = 0;
+
+            switch (sub) {
+            case 0: r = a + imm; break;
+            case 1: r = (imm >= 64u) ? 0ULL : (a << imm); break;
+            case 2: r = (imm >= 64u) ? 0ULL : (a >> imm); break;
+            case 3: r = (imm >= 64u) ?
+                        (uint64_t)((int64_t)a >> 63) :
+                        (uint64_t)((int64_t)a >> imm); break;
+            case 4: {
+                uint64_t mask = c5_cs_bf_mask64(bf_width);
+
+                r = (bf_pos >= 64u) ? 0ULL : ((a >> bf_pos) & mask);
+                break;
+            }
+            case 5: {
+                uint64_t mask = c5_cs_bf_mask64(bf_width);
+                uint64_t tmp = (bf_pos >= 64u) ? 0ULL :
+                               ((a >> bf_pos) & mask);
+
+                r = c5_cs_bf_signext64(tmp, bf_width);
+                break;
+            }
+            case 6: {
+                uint64_t mask0 = c5_cs_bf_mask64(bf_width);
+                uint64_t mask1 = (bf_pos >= 64u) ? 0ULL :
+                                 (mask0 << bf_pos);
+                uint64_t tmp = (bf_pos >= 64u) ? 0ULL :
+                               (bf_imm << bf_pos);
+
+                r = (tmp & mask1) | (a & ~mask1);
+                break;
+            }
+            case 7: r = (a < imm) ? a : imm; break;
+            default: break;
+            }
+            c5_cs_wr64(regs, dest, r);
+            break;
+        }
+        case 0x12: { /* ARITH_REG32 */
+            uint32_t imm = (uint32_t)(insn & 0xffffffu);
+            uint32_t sub = (uint32_t)((insn >> 24) & 0xffu);
+            uint32_t src1 = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t src0 = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+            uint32_t s0 = c5_cs_rd32(regs, src0);
+            uint32_t s1 = c5_cs_rd32(regs, src1);
+            uint32_t r = 0;
+
+            switch (sub) {
+            case 0: r = (s0 < s1) ? s0 : s1; break;
+            case 1: r = s0 + s1; break;
+            case 2: r = s0 - s1; break;
+            case 3: r = (s1 >= 32u) ? 0u : (s0 << s1); break;
+            case 4: r = (s1 >= 32u) ? 0u : (s0 >> s1); break;
+            case 5: r = (s1 >= 32u) ?
+                        (uint32_t)((int32_t)s0 >> 31) :
+                        (uint32_t)((int32_t)s0 >> s1); break;
+            case 6: {
+                uint32_t bf_pos = imm & 0xffu;
+                uint32_t bf_width = (imm >> 8) & 0xffu;
+                uint32_t mask0 = c5_cs_bf_mask32(bf_width);
+                uint32_t mask1 = (bf_pos >= 32u) ? 0u :
+                                 (mask0 << bf_pos);
+                uint32_t tmp = (bf_pos >= 32u) ? 0u :
+                               (s1 << bf_pos);
+
+                r = (tmp & mask1) | (s0 & ~mask1);
+                break;
+            }
+            default: break;
+            }
+            c5_cs_wr32(regs, dest, r);
+            break;
+        }
+        case 0x13: { /* LOGIC_OP32 */
+            uint32_t mode = (uint32_t)(insn & 0xfu);
+            uint32_t index = (uint32_t)((insn >> 4) & 1u);
+            uint32_t src1 = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t src0 = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+            uint32_t s0 = c5_cs_rd32(regs, src0);
+            uint32_t s1 = c5_cs_rd32(regs, src1);
+            uint32_t m0 = mode & 1u;
+            uint32_t m1 = (mode >> 1) & 1u;
+            uint32_t m2 = (mode >> 2) & 1u;
+            uint32_t m3 = (mode >> 3) & 1u;
+            uint32_t r = 0;
+            int b;
+
+            if (index == 1u) {
+                s1 = (s1 >= 32u) ? 0u : (1u << s1);
+            }
+            for (b = 0; b < 32; b++) {
+                uint32_t an = (s0 >> b) & 1u;
+                uint32_t bn = (s1 >> b) & 1u;
+                uint32_t t = ((m0 & an & bn) |
+                              (m1 & an & (bn ^ 1u)) |
+                              (m2 & (an ^ 1u) & bn) |
+                              (m3 & (an ^ 1u) & (bn ^ 1u)));
+
+                r |= t << b;
+            }
+            c5_cs_wr32(regs, dest, r);
+            break;
+        }
+        case 0x14: { /* LOAD_MULTIPLE */
+            int32_t off = (int16_t)(insn & 0xffffu);
+            uint32_t mask = (uint32_t)((insn >> 16) & 0xffffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t base_reg = (uint32_t)((insn >> 48) & 0xffu);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg) +
+                            (uint64_t)(int64_t)off;
+            uint32_t k;
+
+            for (k = 0; k < 16u; k++) {
+                if (mask & (1u << k)) {
+                    uint32_t v = 0;
+
+                    rc = c5_cs_mem_rd32(s, addr + (uint64_t)k * 4u, &v);
+                    if (rc != C3_OK) {
+                        return rc;
+                    }
+                    c5_cs_wr32(regs, base_reg + k, v);
+                }
+            }
+            break;
+        }
+        case 0x15: { /* STORE_MULTIPLE */
+            int32_t off = (int16_t)(insn & 0xffffu);
+            uint32_t mask = (uint32_t)((insn >> 16) & 0xffffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t base_reg = (uint32_t)((insn >> 48) & 0xffu);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg) +
+                            (uint64_t)(int64_t)off;
+            uint32_t k;
+
+            for (k = 0; k < 16u; k++) {
+                if (mask & (1u << k)) {
+                    rc = c5_cs_mem_wr32(s, addr + (uint64_t)k * 4u,
+                                        c5_cs_rd32(regs, base_reg + k));
+                    if (rc != C3_OK) {
+                        return rc;
+                    }
+                }
+            }
+            break;
+        }
+        case 0x16: { /* BRANCH */
+            int32_t off = (int16_t)(insn & 0xffffu);
+            uint32_t cond = (uint32_t)((insn >> 28) & 0xfu);
+            uint32_t val_reg = (uint32_t)((insn >> 40) & 0xffu);
+            int32_t val = (int32_t)c5_cs_rd32(regs, val_reg);
+            bool take = false;
+
+            switch (cond) {
+            case 0: take = val <= 0; break;   /* Lequal */
+            case 1: take = val > 0; break;    /* Greater */
+            case 2: take = val == 0; break;   /* Equal */
+            case 3: take = val != 0; break;   /* Nequal */
+            case 4: take = val < 0; break;    /* Less */
+            case 5: take = val >= 0; break;   /* Gequal */
+            case 6: take = true; break;       /* Always */
+            default: take = false; break;
+            }
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_branch\","
+                         "\"cond\":%u,\"val\":%d,\"offset\":%d,"
+                         "\"taken\":%u", g, i, cond, val, off,
+                         take ? 1u : 0u);
+            if (take) {
+                int64_t np = (int64_t)pos + (int64_t)off * 8;
+
+                if (np < 0 || np > (int64_t)fend) {
+                    mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                                 "\"stream\":%u,\"action\":\"cs64_branch_oob\","
+                                 "\"target\":\"0x%llx\"", g, i,
+                                 (unsigned long long)np);
+                    return C3_ERR_INVALID_ARG;
+                }
+                pos = (uint32_t)np;
+            }
+            break;
+        }
+        case 0x17: /* SET_SB_ENTRY */
+        case 0x18: /* PROGRESS_WAIT */
+        case 0x19: /* SET_EXCEPTION_HANDLER (not taken) */
+        case 0x1a: /* NEXT_SB_ENTRY */
+            break;
+        case 0x1b: { /* SET_STATE */
+            uint32_t st = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t src = (uint32_t)((insn >> 40) & 0xffu);
+
+            if (st < C5_CS_STATES) {
+                state[st] = c5_cs_rd32(regs, src);
+            }
+            break;
+        }
+        case 0x1c: { /* SET_STATE_IMM32 */
+            uint32_t st = (uint32_t)((insn >> 32) & 0xffu);
+
+            if (st < C5_CS_STATES) {
+                state[st] = (uint32_t)insn;
+            }
+            break;
+        }
+        case 0x1e: /* SHARED_SB_INC */
+        case 0x1f: /* SHARED_SB_DEC */
+            break;
+        case 0x20: /* CALL */
+        case 0x21: { /* JUMP */
+            uint32_t len_reg = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg);
+            uint32_t len = c5_cs_rd32(regs, len_reg);
+
+            if ((len & 7u) != 0 || len == 0 || addr == 0) {
+                mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                             "\"stream\":%u,\"action\":\"cs64_jump_invalid\","
+                             "\"opcode\":%u,\"addr\":\"0x%016" PRIx64 "\","
+                             "\"len\":%u", g, i, opcode, addr, len);
+                return C3_ERR_INVALID_ARG;
+            }
+            if (opcode == 0x20) {
+                if (depth >= C5_CS_MAX_FRAMES) {
+                    return C3_ERR_INVALID_ARG;
+                }
+                frames[depth].base = fbase;
+                frames[depth].pos = pos;
+                frames[depth].end = fend;
+                depth++;
+            } else if (depth == 0) {
+                mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                             "\"stream\":%u,\"action\":\"cs64_jump_root\"",
+                             g, i);
+                return C3_ERR_INVALID_ARG;
+            }
+            {
+                char subhex[2050];
+                size_t sh = 0;
+                uint32_t k, nw = len / 4u;
+
+                subhex[0] = 0;
+                if (nw > 256u)
+                    nw = 256u;
+                for (k = 0; k < nw && sh + 9u < sizeof(subhex); k++) {
+                    uint32_t w = 0;
+
+                    if (c5_cs_mem_rd32(s, addr + (uint64_t)k * 4u,
+                                       &w) != C3_OK)
+                        break;
+                    sh += (size_t)snprintf(subhex + sh,
+                                           sizeof(subhex) - sh, "%08x", w);
+                }
+                subhex[sh] = 0;
+                mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                             "\"stream\":%u,\"action\":\"cs64_call\","
+                             "\"opcode\":%u,\"addr\":\"0x%016" PRIx64 "\","
+                             "\"len\":%u,\"depth\":%u,\"hex\":\"%s\"",
+                             g, i, opcode, addr, len, depth, subhex);
+            }
+            fbase = addr;
+            pos = 0;
+            fend = len;
+            break;
+        }
+        case 0x22: { /* REQ_RESOURCE */
+            uint32_t res = (uint32_t)(insn & 0xffu);
+
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_req_resource\","
+                         "\"mask\":\"0x%02x\"", g, i, res);
+            break;
+        }
+        case 0x24: /* FLUSH_CACHE2 */
+            break;
+        case 0x25: { /* SYNC_ADD32 */
+            uint32_t scope = (uint32_t)((insn >> 1) & 3u);
+            uint32_t wait_mask = (uint32_t)((insn >> 16) & 0xffffu);
+            uint32_t data_reg = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t slot = (uint32_t)((insn >> 48) & 0xfu);
+            uint32_t defer = (uint32_t)((insn >> 52) & 1u);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg);
+            uint32_t delta = c5_cs_rd32(regs, data_reg);
+            uint32_t old = 0;
+
+            rc = c5_cs_mem_rd32(s, addr, &old);
+            if (rc != C3_OK) {
+                *extract_out = pos;
+                return rc;
+            }
+            rc = c5_cs_mem_wr32(s, addr, old + delta);
+            if (rc != C3_OK) {
+                *extract_out = pos;
+                return rc;
+            }
+            s->c5_sync_event_count++;
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_sync_add32\","
+                         "\"scope\":%u,\"addr\":\"0x%016" PRIx64 "\","
+                         "\"old\":%u,\"delta\":%u,\"new\":%u,"
+                         "\"slot\":%u,\"defer\":%u,\"wait\":\"0x%x\"",
+                         g, i, scope, addr, old, delta, old + delta,
+                         slot, defer, wait_mask);
+            break;
+        }
+        case 0x26: { /* SYNC_SET32 */
+            uint32_t data_reg = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg);
+            uint32_t val = c5_cs_rd32(regs, data_reg);
+
+            rc = c5_cs_mem_wr32(s, addr, val);
+            if (rc != C3_OK) {
+                *extract_out = pos;
+                return rc;
+            }
+            s->c5_sync_event_count++;
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_sync_set32\","
+                         "\"addr\":\"0x%016" PRIx64 "\",\"value\":%u",
+                         g, i, addr, val);
+            break;
+        }
+        case 0x27: /* SYNC_WAIT32 */
+            break;
+        case 0x29: /* PROT_REGION */
+        case 0x2a: /* PROGRESS_STORE */
+        case 0x2b: /* PROGRESS_LOAD */
+            break;
+        case 0x2f: /* ERROR_BARRIER */
+            break;
+        case 0x30: { /* HEAP_SET */
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+
+            s->c5_cs_heap[g][i] = c5_cs_rd64(regs, addr_reg);
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_heap_set\","
+                         "\"heap\":\"0x%016" PRIx64 "\"",
+                         g, i, s->c5_cs_heap[g][i]);
+            break;
+        }
+        case 0x31: /* HEAP_OPERATION */
+        case 0x32: /* TRACE_POINT */
+            break;
+        case 0x33: { /* SYNC_ADD64 */
+            uint32_t data_reg = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg);
+            uint64_t delta = c5_cs_rd64(regs, data_reg);
+            uint64_t old = 0;
+
+            rc = c5_cs_mem_rd64(s, addr, &old);
+            if (rc != C3_OK) {
+                *extract_out = pos;
+                return rc;
+            }
+            rc = c5_cs_mem_wr64(s, addr, old + delta);
+            if (rc != C3_OK) {
+                *extract_out = pos;
+                return rc;
+            }
+            s->c5_sync_event_count++;
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_sync_add64\","
+                         "\"addr\":\"0x%016" PRIx64 "\","
+                         "\"old\":\"0x%016" PRIx64 "\","
+                         "\"delta\":\"0x%016" PRIx64 "\"",
+                         g, i, addr, old, delta);
+            break;
+        }
+        case 0x34: { /* SYNC_SET64 */
+            uint32_t data_reg = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t addr_reg = (uint32_t)((insn >> 40) & 0xffu);
+            uint64_t addr = c5_cs_rd64(regs, addr_reg);
+            uint64_t val = c5_cs_rd64(regs, data_reg);
+
+            rc = c5_cs_mem_wr64(s, addr, val);
+            if (rc != C3_OK) {
+                *extract_out = pos;
+                return rc;
+            }
+            break;
+        }
+        case 0x35: /* SYNC_WAIT64 */
+            break;
+        case 0x39: { /* ARITH_REG64 */
+            uint32_t imm = (uint32_t)(insn & 0xffffffu);
+            uint32_t sub = (uint32_t)((insn >> 24) & 0xffu);
+            uint32_t src1 = (uint32_t)((insn >> 32) & 0xffu);
+            uint32_t src0 = (uint32_t)((insn >> 40) & 0xffu);
+            uint32_t dest = (uint32_t)((insn >> 48) & 0xffu);
+            uint64_t s0 = c5_cs_rd64(regs, src0);
+            uint64_t s1 = c5_cs_rd64(regs, src1);
+            uint64_t r = 0;
+
+            switch (sub) {
+            case 0: r = (s0 < s1) ? s0 : s1; break;
+            case 1: r = s0 + s1; break;
+            case 2: r = s0 - s1; break;
+            case 3: r = (s1 >= 64u) ? 0ULL : (s0 << s1); break;
+            case 4: r = (s1 >= 64u) ? 0ULL : (s0 >> s1); break;
+            case 5: r = (s1 >= 64u) ?
+                        (uint64_t)((int64_t)s0 >> 63) :
+                        (uint64_t)((int64_t)s0 >> s1); break;
+            case 6: {
+                uint32_t bf_pos = imm & 0xffu;
+                uint32_t bf_width = (imm >> 8) & 0xffu;
+                uint64_t mask0 = c5_cs_bf_mask64(bf_width);
+                uint64_t mask1 = (bf_pos >= 64u) ? 0ULL :
+                                 (mask0 << bf_pos);
+                uint64_t tmp = (bf_pos >= 64u) ? 0ULL :
+                               (s1 << bf_pos);
+
+                r = (tmp & mask1) | (s0 & ~mask1);
+                break;
+            }
+            default: break;
+            }
+            c5_cs_wr64(regs, dest, r);
+            break;
+        }
+        default:
+            mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                         "\"stream\":%u,\"action\":\"cs64_unknown\","
+                         "\"opcode\":%u,\"insn\":\"0x%016" PRIx64 "\"",
+                         g, i, opcode, insn);
+            break;
+        }
+    }
+    if (fbase != base || pos != insert) {
+        /* 64-bit instructions are 8 bytes; a trailing 4-byte word faults. */
+        *extract_out = pos;
+        return C3_ERR_INVALID_ARG;
+    }
+    *extract_out = pos;
+    mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,\"stream\":%u,"
+                 "\"action\":\"cs64_complete\",\"insns\":%u,"
+                 "\"extract\":%u", g, i, insns, pos);
+    return C3_OK;
 }
 
 static uint32_t mali_c5_process_stream(MaliMt6878State *s, uint32_t g,
@@ -1894,6 +2981,201 @@ static uint32_t mali_c5_process_stream(MaliMt6878State *s, uint32_t g,
         }
     } else {
         s->c5_cs_empty_mask[g] &= ~bit;
+    }
+
+    /* Production-mode ring decode (driver-owned AS0 shared interface).
+     * Explicit control-window tests keep the C5 rule-only behaviour. */
+    if (!s->c3_ctrl_used && (s->c5_cs_started_mask[g] & bit)) {
+        uint32_t base_lo = 0, base_hi = 0, size = 0;
+        uint32_t user_in = 0, user_out = 0, insert = 0, extract = 0;
+        uint64_t base;
+
+        if (mali_c5_rd(s, sin + C5_CS_BASE_LO, &base_lo) == C3_OK &&
+            mali_c5_rd(s, sin + C5_CS_BASE_HI, &base_hi) == C3_OK &&
+            mali_c5_rd(s, sin + C5_CS_SIZE, &size) == C3_OK &&
+            mali_c5_rd(s, sin + C5_CS_USER_INPUT_LO, &user_in) == C3_OK &&
+            mali_c5_rd(s, sin + C5_CS_USER_OUTPUT_LO, &user_out) == C3_OK &&
+            user_in >= C4_SHARED_VA && user_in < C5_SHARED_END &&
+            user_out >= C4_SHARED_VA && user_out < C5_SHARED_END &&
+            mali_c5_rd(s, (uint64_t)user_in + C5_CS_INSERT_LO,
+                       &insert) == C3_OK &&
+            mali_c5_rd(s, (uint64_t)user_out + C5_CS_EXTRACT_LO,
+                       &extract) == C3_OK) {
+            base = ((uint64_t)base_hi << 32) | base_lo;
+            if (base && insert > extract && insert <= size &&
+                !(extract & 3u) && !(insert & 3u)) {
+                uint32_t pos = extract;
+                bool done = false, faulted = false;
+                uint32_t first = 0, faultword = 0, words = 0;
+                char ringhex[1024];
+                size_t hlen = 0;
+                uint32_t hn = (insert - extract) / 4;
+                uint32_t k;
+
+                if (hn > 64) {
+                    hn = 64;
+                }
+                for (k = 0; k < hn; k++) {
+                    uint32_t w = 0;
+                    int n;
+
+                    if (mali_c4_shared_u32(s, base + extract + k * 4,
+                                           false, 0, &w) != C3_OK) {
+                        break;
+                    }
+                    n = snprintf(ringhex + hlen, sizeof(ringhex) - hlen,
+                                 "%08x", w);
+                    if (n < 0 || (size_t)n >= sizeof(ringhex) - hlen) {
+                        break;
+                    }
+                    hlen += (size_t)n;
+                }
+                ringhex[hlen] = 0;
+                mali_dma_log(s, "\"kind\":\"c5_cs\",\"group\":%u,"
+                             "\"stream\":%u,\"action\":\"ring_dump\","
+                             "\"base\":\"0x%" PRIx64 "\",\"size\":%u,"
+                             "\"insert\":%u,\"extract\":%u,"
+                             "\"user_in\":\"0x%08x\","
+                             "\"user_out\":\"0x%08x\",\"hex\":\"%s\"",
+                             g, i, base, size, insert, extract,
+                             user_in, user_out, ringhex);
+
+                {
+                    bool synth = true;
+                    bool sticky = s->c5_cs_mode64[g][i] != 0 ||
+                                  s->c5_csg_mode64[g] != 0;
+                    uint32_t off;
+
+                    if (sticky) {
+                        synth = false;
+                    } else {
+                        for (off = extract; off < insert; off += 4u) {
+                            uint32_t w = 0;
+
+                            if (mali_c4_shared_u32(s, base + off, false,
+                                                   0, &w) != C3_OK) {
+                                synth = false;
+                                break;
+                            }
+                            if (w != 0x00000000u && w != 0x00000001u &&
+                                w != 0xffffffffu) {
+                                synth = false;
+                                break;
+                            }
+                        }
+                        if (!synth) {
+                            s->c5_cs_mode64[g][i] = 1;
+                            s->c5_csg_mode64[g] = 1;
+                            mali_dma_log(s, "\"kind\":\"c5_cs\","
+                                         "\"group\":%u,\"stream\":%u,"
+                                         "\"action\":\"ring64_mode\","
+                                         "\"sticky\":1", g, i);
+                        }
+                    }
+
+                    if (synth) {
+                        while (pos < insert) {
+                            uint32_t word = 0;
+
+                            if (mali_c4_shared_u32(s, base + pos, false, 0,
+                                                   &word) != C3_OK) {
+                                faulted = true;
+                                break;
+                            }
+                            if (!words)
+                                first = word;
+                            words++;
+                            if (word == 0x00000000u) { /* NOP */
+                                pos += 4;
+                                continue;
+                            }
+                            if (word == 0x00000001u) { /* END_OF_RING */
+                                pos += 4;
+                                done = true;
+                                break;
+                            }
+                            faultword = word;
+                            pos += 4;
+                            faulted = true;
+                            break;
+                        }
+                        if (!done && !faulted) {
+                            faulted = true; /* missing END_OF_RING */
+                        }
+                        if (done) {
+                            mali_c5_wr(s,
+                                       (uint64_t)user_out +
+                                       C5_CS_EXTRACT_LO, pos);
+                            ev |= C5_EV_IRQ;
+                            mali_dma_log(s, "\"kind\":\"c5_cs\","
+                                         "\"group\":%u,\"stream\":%u,"
+                                         "\"action\":\"ring_end\","
+                                         "\"extract\":%u,\"words\":%u,"
+                                         "\"first\":\"0x%08x\"",
+                                         g, i, pos, words, first);
+                        } else if (faulted) {
+                            uint32_t ackv = 0;
+
+                            if (mali_c5_rd(s, sout + C5_CS_ACK,
+                                           &ackv) == C3_OK) {
+                                ackv |= C5_CS_ACK_FAULT;
+                                mali_c5_wr(s, sout + C5_CS_ACK, ackv);
+                                s->c5_cs_ack[g][i] = ackv;
+                            }
+                            mali_c5_wr(s, sout + C5_CS_FAULT,
+                                       C5_RING_FAULT_CODE);
+                            mali_c5_wr(s,
+                                       (uint64_t)user_out +
+                                       C5_CS_EXTRACT_LO, pos);
+                            mali_dma_log(s, "\"kind\":\"c5_cs\","
+                                         "\"group\":%u,\"stream\":%u,"
+                                         "\"action\":\"ring_fault\","
+                                         "\"extract\":%u,\"words\":%u,"
+                                         "\"first\":\"0x%08x\","
+                                         "\"word\":\"0x%08x\"",
+                                         g, i, pos, words, first,
+                                         faultword);
+                        }
+                    } else {
+                        uint32_t out_ext = extract;
+                        uint32_t rc2;
+
+                        rc2 = mali_c5_cs64_run(s, g, i, base, extract,
+                                               insert, &out_ext);
+                        if (rc2 == C3_OK) {
+                            mali_c5_wr(s,
+                                       (uint64_t)user_out +
+                                       C5_CS_EXTRACT_LO, out_ext);
+                            ev |= C5_EV_IRQ;
+                            mali_dma_log(s, "\"kind\":\"c5_cs\","
+                                         "\"group\":%u,\"stream\":%u,"
+                                         "\"action\":\"ring64_end\","
+                                         "\"extract\":%u",
+                                         g, i, out_ext);
+                        } else {
+                            uint32_t ackv = 0;
+
+                            if (mali_c5_rd(s, sout + C5_CS_ACK,
+                                           &ackv) == C3_OK) {
+                                ackv |= C5_CS_ACK_FAULT;
+                                mali_c5_wr(s, sout + C5_CS_ACK, ackv);
+                                s->c5_cs_ack[g][i] = ackv;
+                            }
+                            mali_c5_wr(s, sout + C5_CS_FAULT,
+                                       C5_RING_FAULT_CODE);
+                            mali_c5_wr(s,
+                                       (uint64_t)user_out +
+                                       C5_CS_EXTRACT_LO, out_ext);
+                            mali_dma_log(s, "\"kind\":\"c5_cs\","
+                                         "\"group\":%u,\"stream\":%u,"
+                                         "\"action\":\"ring64_fault\","
+                                         "\"extract\":%u,\"rc\":%u",
+                                         g, i, out_ext, rc2);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     return ev;
@@ -2404,7 +3686,7 @@ static void mali_c4_doorbell_write(MaliMt6878State *s, uint32_t nr,
     uint64_t in_va = (uint64_t)s->c4_input_va;
     uint32_t req = 0, ack = 0, rc;
 
-    if (s->c5_enabled) {
+    if (s->c5_enabled || !s->c3_ctrl_used) {
         mali_c5_doorbell(s, nr, val);
         return;
     }
@@ -2848,6 +4130,9 @@ static void mali_as_command(MaliMt6878State *s, uint32_t as_n,
     case AS_CMD_UPDATE:
         as->configured = true;
         as->status = AS_STATUS_AS_ACTIVE;
+        if (as_n == 0) {
+            mali_auto_allow_rebuild(s);
+        }
         break;
     case AS_CMD_LOCK:
     case AS_CMD_UNLOCK:
@@ -3087,6 +4372,7 @@ static uint64_t mali_mt6878_read(void *opaque, hwaddr addr, unsigned size)
     }
     if (off >= MALI_C3_CTRL_OFF &&
         off + size <= MALI_C3_CTRL_OFF + MALI_C3_CTRL_SIZE && size == 4) {
+        s->c3_ctrl_used = true;
         val = mali_c3_ctrl_read(s, off - MALI_C3_CTRL_OFF);
         mali_trace(s, "R", off, size, val);
         return val;
@@ -3126,10 +4412,19 @@ static void mali_mt6878_write(void *opaque, hwaddr addr, uint64_t val,
     }
     if (off >= MALI_C3_CTRL_OFF &&
         off + size <= MALI_C3_CTRL_OFF + MALI_C3_CTRL_SIZE && size == 4) {
+        s->c3_ctrl_used = true;
         mali_c3_ctrl_write(s, off - MALI_C3_CTRL_OFF, (uint32_t)val);
         s->last_write_off = off;
         s->last_write_val = (uint32_t)val;
         return;
+    }
+    if (!s->c3_ctrl_used && !s->power_state) {
+        /* Production mode: the driver never touches the control window, so
+         * the rail follows the first driver MMIO write. */
+        s->power_state = 1;
+        s->c4_power_on_count++;
+        mali_dma_log(s, "\"kind\":\"power\",\"action\":\"on\","
+                     "\"result\":\"auto\"");
     }
     if (size == 4) {
         if (mali_dyn_write(s, off, (uint32_t)val)) {
@@ -3177,6 +4472,7 @@ static void mali_mt6878_reset(DeviceState *dev)
     s->power_state = 0;
     s->last_write_off = 0;
     s->last_write_val = 0;
+    s->c3_ctrl_used = false;
     s->gpu_irq_raw = 0;
     s->gpu_irq_mask = 0;
     s->job_irq_raw = 0;

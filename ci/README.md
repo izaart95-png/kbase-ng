@@ -28,6 +28,6 @@ OUT_DIR="$PWD/out-ng" bash build/phase3/build_ng.sh
 
 Then `python3 tools/ci_checks.py --module out/kbase_ng_stub.ko --ng-module
 out-ng/kbase_ng.ko` verifies the ELF identity, the frozen import allowlists, and the
-45-entry `__versions` CRC table. `build/phase2/build_stub.sh` and
+50-entry `__versions` CRC table (49 imports + `module_layout`). `build/phase2/build_stub.sh` and
 `build/phase3/build_ng.sh` keep the original local paths as defaults, so the host
 build recipe is unchanged unless the `KBASE_*` overrides are set.
